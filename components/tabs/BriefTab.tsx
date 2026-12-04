@@ -16,6 +16,27 @@ type State = { prompt: string; first: string; validated?: { format: string; url:
 type Mode = 'create' | 'adapt' | 'edit'
 
 const emptyShot: Shot = { versions: [], status: 'idle' }
+
+/** Recadrage centré au ratio « w:h » puis redimensionnement à 2048 px de côté long (JPEG). */
+async function cropToRatio(file: File, ratio: string, longSide = 2048): Promise<File> {
+  const [rw, rh] = ratio.split(':').map(Number)
+  const bmp = await createImageBitmap(file)
+  const target = rw / rh
+  let sw = bmp.width, sh = bmp.height
+  if (sw / sh > target) sw = Math.round(sh * target); else sh = Math.round(sw / target)
+  const sx = Math.round((bmp.width - sw) / 2), sy = Math.round((bmp.height - sh) / 2)
+  const W = rw >= rh ? longSide : Math.round(longSide * target)
+  const H = rw >= rh ? Math.round(longSide / target) : longSide
+  const c = document.createElement('canvas'); c.width = W; c.height = H
+  const ctx = c.getContext('2d')
+  if (!ctx) throw new Error('Canvas 2D indisponible')
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, W, H)
+  bmp.close()
+  const blob = await new Promise<Blob | null>(r => c.toBlob(r, 'image/jpeg', 0.92))
+  if (!blob) throw new Error('Recadrage du décor impossible')
+  return new File([blob], file.name.replace(/\.[^.]+$/, '') + `_${rw}x${rh}.jpg`, { type: 'image/jpeg' })
+}
 const safe = (s: string) => s.replace(/[\/\\:*?"<>|]/g, '_').trim() || 'visuel'
 
 function Thumb({ load, title, version, replaced, onReplace }: { load: () => Promise<File | undefined>; title: string; version: unknown; replaced: boolean; onReplace: (f: File) => void }) {
@@ -112,22 +133,26 @@ export default function BriefTab() {
   const replaceFile = async (name: string, f: File) => {
     try {
       replRef.current = { ...replRef.current, [name]: await toWebImage(f) }
-      urlCache.current.delete(name); setReplacements(replRef.current)
+      for (const k of [...urlCache.current.keys()]) if (k === name || k.startsWith(`${name}@`)) urlCache.current.delete(k)
+      setReplacements(replRef.current)
     } catch (e: any) { setError(`Remplacement de ${name} : ${e?.message ?? e}`) }
   }
-  const urlFor = (name: string) => {
-    let p = urlCache.current.get(name)
+  /** ratio fourni = image « canvas » (décor) : recadrée au centre au format de sortie et mise à taille fixe, identique pour tous les visuels. */
+  const urlFor = (name: string, ratio?: string) => {
+    const key = ratio ? `${name}@${ratio}` : name
+    let p = urlCache.current.get(key)
     if (!p) {
       p = (async () => {
         const f = await fileFor(name)
         if (!f) throw new Error(`Fichier absent du ZIP : ${name}`)
         let file = f
-        try { file = await compressImage(f, { maxSide: 2048, quality: 0.92 }) } catch { /* brut */ }
+        if (ratio) file = await cropToRatio(f, ratio)
+        else { try { file = await compressImage(f, { maxSide: 2048, quality: 0.92 }) } catch { /* brut */ } }
         return (await upload(`brief-inputs/${Date.now()}-${safe(file.name)}`, file, { access: 'public', handleUploadUrl: '/api/blob-upload', contentType: file.type || 'image/jpeg' })).url
       })()
       const mine = p
-      p.catch(() => { if (urlCache.current.get(name) === mine) urlCache.current.delete(name) })
-      urlCache.current.set(name, p)
+      p.catch(() => { if (urlCache.current.get(key) === mine) urlCache.current.delete(key) })
+      urlCache.current.set(key, p)
     }
     return p
   }
@@ -161,7 +186,7 @@ export default function BriefTab() {
     const prompt = buildPrompt(it, format, mode, st.note.trim())
     patchShot(it.id, format, { status: 'running', error: undefined })
     try {
-      const refUrls = mode === 'adapt' ? before : [...before, ...(await Promise.all(it.images.map(im => urlFor(im.file))))]
+      const refUrls = mode === 'adapt' ? before : [...before, ...(await Promise.all(it.images.map(im => urlFor(im.file, im.canvas ? format : undefined))))]
       const res = await fetch('/api/studio/free', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt, ratio: format, quality, refUrls }),

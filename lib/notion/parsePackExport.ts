@@ -4,7 +4,7 @@
  */
 import { readZipIndex, extractEntry, getEntryDataOffset, type ZipEntry } from './zipReader'
 
-export type PackImage = { file: string; role: string }
+export type PackImage = { file: string; role: string; canvas?: boolean }   // canvas = décor recadré au format de sortie avant envoi
 export type PackItem = {
   id: string
   sku: string
@@ -33,7 +33,7 @@ export function parseInstructions(text: string): PackInstructions {
     if (typeof it?.prompt !== 'string' || !it.prompt.trim()) throw new Error(`Instructions : prompt manquant pour « ${name} ».`)
     const formats: string[] = Array.isArray(it.formats) ? [...new Set<string>(it.formats.map(String))] : []
     if (!formats.length || formats.some(f => !RATIOS.has(f))) throw new Error(`Instructions : format absent ou inconnu pour « ${name} » (${formats.join(', ') || 'vide'}).`)
-    const images: PackImage[] = (Array.isArray(it.images) ? it.images : []).map((im: any) => ({ file: String(im?.file ?? ''), role: String(im?.role ?? '') }))
+    const images: PackImage[] = (Array.isArray(it.images) ? it.images : []).map((im: any) => ({ file: String(im?.file ?? ''), role: String(im?.role ?? ''), canvas: !!im?.canvas }))
     if (images.some(im => !im.file)) throw new Error(`Instructions : nom de fichier manquant pour « ${name} ».`)
     return { id, sku: String(it.sku ?? id), group: it.group ? String(it.group) : undefined, formats, images, prompt: it.prompt.trim(), formatNotes: it.formatNotes ?? {}, brief: it.brief, alerts: Array.isArray(it.alerts) ? it.alerts.map(String) : [] }
   })
