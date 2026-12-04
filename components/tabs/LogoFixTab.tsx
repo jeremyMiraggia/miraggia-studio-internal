@@ -7,6 +7,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { upload } from '@vercel/blob/client'
 import Dropzone from '@/components/ui/Dropzone'
+import LogoBatch from '@/components/tabs/LogoBatch'
 import {
   buildLogoPrompt, canvasBlob, collerLogo, cropResize, effacerAncienLogo, expandBox, fileToImg, harmoniser, IA_H, IA_W,
   imgToCanvas, localiserLogo, masqueIA, preparerLogo, qa, RENDUS, zoneRecadrage,
@@ -39,6 +40,7 @@ function View({ img, box, zoom, title }: { img: Img; box: Box; zoom: number; tit
 }
 
 export default function LogoFixTab() {
+  const [mode, setMode] = useState<'unitaire' | 'batch'>('unitaire')
   const [srcFiles, setSrcFiles] = useState<File[]>([])
   const [logoFiles, setLogoFiles] = useState<File[]>([])
   const [src, setSrc] = useState<Img | null>(null)
@@ -237,6 +239,16 @@ export default function LogoFixTab() {
     <div style={{ maxWidth: 1200 }}>
       <style>{`@keyframes lfspin { to { transform: rotate(360deg) } } @keyframes lfbar { 0% { margin-left: -40% } 100% { margin-left: 100% } }`}</style>
       <h2 style={{ margin: '0 0 4px', color: '#0D4A5C' }}>🏷 Logo</h2>
+      <div style={{ display: 'flex', gap: 6, margin: '8px 0 12px' }}>
+        {(['unitaire', 'batch'] as const).map(m => (
+          <button key={m} onClick={() => setMode(m)} disabled={busy}
+                  style={{ padding: '6px 14px', borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer',
+                           border: '1px solid #0D4A5C', background: mode === m ? '#0D4A5C' : '#fff', color: mode === m ? '#fff' : '#0D4A5C' }}>
+            {m === 'unitaire' ? 'Unitaire' : 'BATCH (dossiers)'}
+          </button>
+        ))}
+      </div>
+      {mode === 'batch' ? <LogoBatch /> : <>
       {(busy || error) && (
         <div style={{ position: 'sticky', top: 0, zIndex: 5, marginBottom: 12, borderRadius: 10, padding: '10px 14px',
                       background: error && !busy ? '#FEF2F2' : '#E8F2F5', border: `1px solid ${error && !busy ? '#FCA5A5' : '#9CC9D6'}`, boxShadow: '0 2px 8px rgba(0,0,0,0.08)' }}>
@@ -342,6 +354,7 @@ export default function LogoFixTab() {
           </div>
         </div>
       )}
+      </>}
     </div>
   )
 }
