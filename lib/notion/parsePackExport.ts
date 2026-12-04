@@ -8,6 +8,7 @@ export type PackImage = { file: string; role: string }
 export type PackItem = {
   id: string
   sku: string
+  group?: string                          // regroupement des cartes (ex. un look) ; défaut : id avant le « - »
   formats: string[]                       // 1er = format à valider en premier (modifiable dans l'onglet)
   images: PackImage[]                     // envoyées dans cet ordre : IMAGE 1, IMAGE 2…
   prompt: string                          // {{1}}, {{2}}… = rang dans « images »
@@ -34,7 +35,7 @@ export function parseInstructions(text: string): PackInstructions {
     if (!formats.length || formats.some(f => !RATIOS.has(f))) throw new Error(`Instructions : format absent ou inconnu pour « ${name} » (${formats.join(', ') || 'vide'}).`)
     const images: PackImage[] = (Array.isArray(it.images) ? it.images : []).map((im: any) => ({ file: String(im?.file ?? ''), role: String(im?.role ?? '') }))
     if (images.some(im => !im.file)) throw new Error(`Instructions : nom de fichier manquant pour « ${name} ».`)
-    return { id, sku: String(it.sku ?? id), formats, images, prompt: it.prompt.trim(), formatNotes: it.formatNotes ?? {}, brief: it.brief, alerts: Array.isArray(it.alerts) ? it.alerts.map(String) : [] }
+    return { id, sku: String(it.sku ?? id), group: it.group ? String(it.group) : undefined, formats, images, prompt: it.prompt.trim(), formatNotes: it.formatNotes ?? {}, brief: it.brief, alerts: Array.isArray(it.alerts) ? it.alerts.map(String) : [] }
   })
   return { project: String(j.project ?? 'projet'), rules: j.rules ? String(j.rules) : undefined, items }
 }

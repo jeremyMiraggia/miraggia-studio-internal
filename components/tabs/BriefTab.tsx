@@ -73,6 +73,7 @@ export default function BriefTab() {
     if (s) patch(id, { shots: { ...s.shots, [f]: { ...(s.shots[f] ?? emptyShot), ...p } } })
   }
   const setAll = (enabled: boolean) => commit(Object.fromEntries(Object.entries(ref.current).map(([k, s]) => [k, { ...s, enabled }])))
+  const setMany = (ids: string[], enabled: boolean) => commit({ ...ref.current, ...Object.fromEntries(ids.filter(id => ref.current[id]).map(id => [id, { ...ref.current[id], enabled }])) })
 
   const busy = running || Object.values(states).some(s => Object.values(s.shots).some(x => x.status === 'running'))
 
@@ -203,6 +204,14 @@ export default function BriefTab() {
     } catch (e: any) { setError(`ZIP : ${e?.message ?? e}`) } finally { setBusyZip(false) }
   }
 
+  // Cartes regroupées (un look = ses visuels côte à côte), ordre du fichier conservé
+  const groups: { key: string; items: PackItem[] }[] = []
+  for (const it of ins?.items ?? []) {
+    const key = it.group ?? it.id.split('-')[0]
+    const g = groups.find(x => x.key === key)
+    if (g) g.items.push(it); else groups.push({ key, items: [it] })
+  }
+
   const missing = ins && zip ? [...new Set(ins.items.flatMap(i => i.images.map(x => x.file)))].filter(f => !zip.has(f) && !replacements[f]) : []
   const ready = !!ins && !!zip
   const cost = (n: number) => (n * (quality === '4K' ? 0.24 : 0.134)).toFixed(2)
@@ -236,9 +245,36 @@ export default function BriefTab() {
             <button disabled={running} onClick={() => setAll(false)} style={grey(running)}>Tout décocher</button>
           </div>
         )}
+        {ins && groups.length > 1 && (
+          <div style={{ marginTop: 10, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {groups.map(g => {
+              const ids = g.items.map(i => i.id)
+              const n = ids.filter(id => states[id]?.enabled).length
+              return (
+                <button key={g.key} disabled={running} onClick={() => setMany(ids, n === 0)} title={n ? 'Décocher ce look' : 'Cocher ce look'}
+                  style={{ ...(n ? btn('#0D4A5C', running) : grey(running)), padding: '3px 8px', fontSize: 11, fontWeight: 500 }}>
+                  {n === ids.length ? '☑' : n ? '◪' : '☐'} {g.key} · {n}/{ids.length}
+                </button>
+              )
+            })}
+          </div>
+        )}
       </div>
 
-      {ins && zip && ins.items.map(it => {
+      {ins && zip && groups.map(g => {
+        const ids = g.items.map(i => i.id)
+        const n = ids.filter(id => states[id]?.enabled).length
+        const solo = g.items.length === 1
+        return (
+          <div key={g.key} style={solo ? undefined : { border: '2px solid #CBD5E1', borderRadius: 14, padding: 12, background: n ? '#F8FAFC' : '#F1F5F9' }}>
+            {!solo && (
+              <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 16, fontWeight: 800, color: '#0D4A5C', cursor: 'pointer', marginBottom: 10 }}>
+                <input type="checkbox" checked={n === ids.length} ref={el => { if (el) el.indeterminate = n > 0 && n < ids.length }} disabled={running} onChange={() => setMany(ids, n === 0)} />
+                {g.key} <span style={{ fontSize: 12, fontWeight: 500, color: '#6B7280' }}>· {n}/{ids.length} visuel{ids.length > 1 ? 's' : ''} coché{n > 1 ? 's' : ''}</span>
+              </label>
+            )}
+            <div style={{ display: 'grid', gridTemplateColumns: solo ? '1fr' : 'repeat(auto-fit, minmax(420px, 1fr))', gap: 12 }}>
+      {g.items.map(it => {
         const s = states[it.id]
         if (!s) return null
         const anyRunning = it.formats.some(f => s.shots[f]?.status === 'running')
@@ -291,6 +327,10 @@ export default function BriefTab() {
             {it.formats.some(f => s.shots[f]?.current) && <input value={s.note} onChange={e => patch(it.id, { note: e.target.value })} placeholder="Consigne de retouche (ex. : guirlande plus fine, nœud plus grand)" style={{ ...inp, width: '100%', boxSizing: 'border-box', marginTop: 8 }} />}
             <button onClick={() => patch(it.id, { showPrompt: !s.showPrompt })} style={{ ...grey(), marginTop: 8, padding: '3px 10px', fontSize: 12 }}>{s.showPrompt ? 'Masquer le prompt' : 'Voir / modifier le prompt'}</button>
             {s.showPrompt && <textarea value={s.prompt} onChange={e => patch(it.id, { prompt: e.target.value })} style={{ width: '100%', minHeight: 220, marginTop: 6, fontSize: 12, border: '1px solid #D1D5DB', borderRadius: 6, padding: 8, boxSizing: 'border-box', fontFamily: 'system-ui' }} />}
+          </div>
+        )
+      })}
+            </div>
           </div>
         )
       })}
