@@ -20,7 +20,7 @@ type LogoLog = { visual: string; ref: string; description?: string; before?: str
 type Out = { visual: string; name: string; blob: Blob; saved: boolean }
 type Job = {
   id: number; name: string; dir?: FileSystemDirectoryHandle; files: File[]
-  isVisual: boolean[]; thumbs: string[]; dims: string[]
+  isVisual: boolean[]; sel: boolean[]; thumbs: string[]; dims: string[]
   status: 'attente' | 'en cours' | 'ok' | 'erreur'; step?: string
   logos: LogoLog[]; cost: number; outs: Out[]; error?: string
 }
@@ -124,7 +124,8 @@ export default function LogoBatch() {
     for (const [i, f] of sorted.entries()) {
       const files = [...f.files].sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true }))
       const sizes = await Promise.all(files.map(async x => { const b = await loadBitmap(x); const s = { w: b.width, h: b.height }; b.close(); return s }))
-      js.push({ id: i, name: f.name, dir: f.dir, files, isVisual: classify(files, sizes), thumbs: files.map(x => URL.createObjectURL(x)),
+      const isVisual = classify(files, sizes)
+      js.push({ id: i, name: f.name, dir: f.dir, files, isVisual, sel: [...isVisual], thumbs: files.map(x => URL.createObjectURL(x)),
         dims: sizes.map(s => `${s.w}×${s.h}`), status: 'attente', logos: [], cost: 0, outs: [] })
     }
     const ignored = list.filter(f => f.files.length < 2).map(f => f.name)
@@ -164,12 +165,16 @@ export default function LogoBatch() {
 
   /* ---------------- traitement d'un dossier ---------------- */
   const processJob = async (job: Job, writable: boolean) => {
-    patch(job.id, { status: 'en cours', step: 'Lecture des images…', logos: [], cost: 0, error: undefined, outs: [] })
+    const cur0 = jobsRef.current.find(j => j.id === job.id)!
+    // seuls les visuels cochés sont (re)faits ; les résultats des autres visuels du dossier sont conservés
+    const todo = new Set(cur0.files.filter((_, i) => cur0.isVisual[i] && cur0.sel[i]).map(f => f.name))
+    patch(job.id, j => ({ status: 'en cours', step: 'Lecture des images…', error: undefined,
+      logos: j.logos.filter(l => !todo.has(l.visual)), outs: j.outs.filter(o => !todo.has(o.visual)) }))
     try {
       const cur = jobsRef.current.find(j => j.id === job.id)!
-      const visuals = cur.files.filter((_, i) => cur.isVisual[i])
+      const visuals = cur.files.filter((_, i) => cur.isVisual[i] && cur.sel[i])
       const refs = cur.files.filter((_, i) => !cur.isVisual[i])
-      if (!visuals.length) throw new Error('Aucun visuel : clique sur une vignette pour la marquer « visuel ».')
+      if (!visuals.length) throw new Error('Aucun visuel coché.')
       if (!refs.length) throw new Error('Aucun logo : clique sur une vignette pour la marquer « logo ».')
       // chaque logo n'est envoyé qu'une fois pour tous les visuels du dossier
       const refUrls = new Map<File, Promise<string>>()
@@ -256,13 +261,16 @@ export default function LogoBatch() {
             saved = true
           } catch { /* repli : téléchargement */ }
         }
-        patch(job.id, j => ({ outs: [...j.outs, { visual: visualFile.name, name: outName, blob, saved }] }))
+        // visuel fait : décoché (recocher pour le refaire)
+        patch(job.id, j => ({ outs: [...j.outs, { visual: visualFile.name, name: outName, blob, saved }],
+          sel: j.sel.map((x, i) => (j.files[i] === visualFile ? false : x)) }))
       }
 
-      const outs = jobsRef.current.find(j => j.id === job.id)!.outs
+      const fin = jobsRef.current.find(j => j.id === job.id)!
+      const outs = fin.outs, nbV = fin.isVisual.filter(Boolean).length
       if (!outs.length) throw new Error('Aucun logo corrigé.')
-      const partial = outs.length < visuals.length || failures > 0
-      patch(job.id, { status: 'ok', step: undefined, error: partial ? `${outs.length}/${visuals.length} visuel(s) corrigé(s)${failures ? `, ${failures} logo(s) en erreur` : ''}` : undefined })
+      const partial = outs.length < nbV || failures > 0
+      patch(job.id, { status: 'ok', step: undefined, error: partial ? `${outs.length}/${nbV} visuel(s) corrigé(s)${failures ? `, ${failures} logo(s) en erreur` : ''}` : undefined })
     } catch (e: any) {
       patch(job.id, { status: 'erreur', step: undefined, error: e?.message ?? String(e) })
     }
@@ -277,7 +285,8 @@ export default function LogoBatch() {
         writable = states.every(s => s === 'granted')
         if (!writable) setError('Écriture dans le dossier refusée : les résultats seront à télécharger (ZIP).')
       }
-      const queue = jobsRef.current.filter(j => (only ? only.includes(j.id) : j.status !== 'ok'))
+      if (only) for (const id of only) patch(id, j => ({ sel: [...j.isVisual] }))
+      const queue = jobsRef.current.filter(j => (!only || only.includes(j.id)) && j.sel.some((x, i) => x && j.isVisual[i]))
       const worker = async () => { for (let j = queue.shift(); j; j = queue.shift()) await processJob(j, writable) }
       await Promise.all(Array.from({ length: CONCURRENCY }, worker))
     } finally { setBusy(false) }
@@ -296,10 +305,14 @@ export default function LogoBatch() {
   const btn = (bg: string): React.CSSProperties => ({ background: bg, color: '#fff', border: 'none', borderRadius: 8, padding: '8px 14px', fontSize: 13, fontWeight: 600, cursor: 'pointer' })
   const small: React.CSSProperties = { padding: '4px 8px', borderRadius: 6, border: '1px solid #D1D5DB', fontSize: 12, cursor: 'pointer', background: '#fff' }
   const COLORS: Record<Job['status'], [string, string]> = { attente: ['#F3F4F6', '#374151'], 'en cours': ['#E8F2F5', '#0D4A5C'], ok: ['#DCFCE7', '#166534'], erreur: ['#FEE2E2', '#991B1B'] }
-  const count = (j: Job) => { const v = j.isVisual.filter(Boolean).length; return { v, l: j.files.length - v } }
-  const nbVisuals = jobs.reduce((s, j) => s + count(j).v, 0)
-  const nbLogos = jobs.reduce((s, j) => { const c = count(j); return s + c.v * c.l }, 0)
-  const toggle = (id: number, i: number) => patch(id, j => ({ isVisual: j.isVisual.map((x, k) => (k === i ? !x : x)) }))
+  const count = (j: Job) => { const v = j.isVisual.filter(Boolean).length; return { v, l: j.files.length - v, s: j.isVisual.filter((x, i) => x && j.sel[i]).length } }
+  const nbVisuals = jobs.reduce((s, j) => s + count(j).s, 0)
+  const nbLogos = jobs.reduce((s, j) => { const c = count(j); return s + c.s * c.l }, 0)
+  const toggle = (id: number, i: number) => patch(id, j => ({ isVisual: j.isVisual.map((x, k) => (k === i ? !x : x)), sel: j.sel.map((x, k) => (k === i ? !j.isVisual[i] : x)) }))
+  const select = (id: number, i: number, v: boolean) => patch(id, j => ({ sel: j.sel.map((x, k) => (k === i ? v : x)) }))
+  const selectJob = (id: number, v: boolean) => patch(id, j => ({ sel: j.isVisual.map(x => x && v) }))
+  const selectAll = (v: boolean, onlyUndone = false) => { for (const j of jobsRef.current) patch(j.id, { sel: j.isVisual.map((x, i) => x && v && !(onlyUndone && j.outs.some(o => o.visual === j.files[i].name))) }) }
+  const isDone = (j: Job, i: number) => j.outs.some(o => o.visual === j.files[i].name)
   const totalCost = jobs.reduce((s, j) => s + j.cost, 0)
   const done = jobs.filter(j => j.status === 'ok' || j.status === 'erreur').length
   const anyOut = jobs.some(j => j.outs.length)
@@ -312,7 +325,8 @@ export default function LogoBatch() {
         et les <strong>photos zoomées des vrais logos</strong> (les mêmes logos sont corrigés sur tous les visuels du dossier). Le tri visuel / logo est automatique
         (nom contenant « logo », sinon images de mêmes dimensions = visuels, sinon la plus grande) : <strong>clique sur une vignette pour changer son rôle</strong>.
         Seule la zone du logo est recollée, le reste de l&apos;image ne bouge pas. Chaque <code>…{OUT_SUFFIX}.jpg</code> est enregistré dans le sous-dossier
-        (Chrome / Edge), sinon proposé en ZIP. Compter ~0,14 $ par logo et par visuel.
+        (Chrome / Edge), sinon proposé en ZIP. <strong>Seuls les visuels cochés sont traités</strong> (case en haut à gauche de chaque visuel, ou case du dossier) ;
+        un visuel corrigé se décoche tout seul (✓) : recoche-le pour le refaire. Compter ~0,14 $ par logo et par visuel.
       </p>
 
       <div style={box}>
@@ -328,14 +342,17 @@ export default function LogoBatch() {
         {jobs.length > 0 && (
           <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 12 }}>
             <span style={{ fontSize: 13, color: '#374151' }}>
-              {jobs.length} dossier{jobs.length > 1 ? 's' : ''} · {nbVisuals} visuel{nbVisuals > 1 ? 's' : ''} · {nbLogos} correction{nbLogos > 1 ? 's' : ''} de logo · ≈ {(nbLogos * 0.14).toFixed(2)} $ estimé
+              {jobs.length} dossier{jobs.length > 1 ? 's' : ''} · <strong>{nbVisuals} visuel{nbVisuals > 1 ? 's' : ''} coché{nbVisuals > 1 ? 's' : ''}</strong> · {nbLogos} correction{nbLogos > 1 ? 's' : ''} de logo · ≈ {(nbLogos * 0.14).toFixed(2)} $ estimé
               {roots.length ? ' · écriture dans les dossiers' : ' · résultats en ZIP'}
               {totalCost > 0 && <> · <strong>{totalCost.toFixed(3)} $ dépensés</strong></>}
             </span>
             <div style={{ flex: 1 }} />
             {busy && <span style={{ fontSize: 13, color: '#0D4A5C' }}>⏳ {done}/{jobs.length} terminés</span>}
-            <button onClick={() => run()} style={btn('#0D4A5C')} disabled={busy || jobs.every(j => j.status === 'ok')}>
-              {jobs.some(j => j.status === 'ok' || j.status === 'erreur') ? '▶ Traiter les dossiers restants' : '▶ Lancer le batch'}
+            <button onClick={() => selectAll(true)} style={small} disabled={busy}>☑ Tout cocher</button>
+            {jobs.some(j => j.outs.length) && <button onClick={() => selectAll(true, true)} style={small} disabled={busy}>☑ Non faits seulement</button>}
+            <button onClick={() => selectAll(false)} style={small} disabled={busy}>☐ Tout décocher</button>
+            <button onClick={() => run()} style={btn('#0D4A5C')} disabled={busy || !nbVisuals}>
+              ▶ Traiter les {nbVisuals} visuel{nbVisuals > 1 ? 's' : ''} coché{nbVisuals > 1 ? 's' : ''}
             </button>
             {anyOut && <button onClick={downloadZip} style={btn(unsaved ? '#0D4A5C' : '#6B7280')} disabled={busy}>⬇ ZIP des résultats</button>}
           </div>
@@ -345,6 +362,10 @@ export default function LogoBatch() {
       {jobs.map(j => (
         <div key={j.id} style={{ ...box, padding: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <input type="checkbox" disabled={busy} title="Cocher / décocher tous les visuels du dossier"
+              checked={count(j).s > 0 && count(j).s === count(j).v}
+              ref={el => { if (el) el.indeterminate = count(j).s > 0 && count(j).s < count(j).v }}
+              onChange={e => selectJob(j.id, e.target.checked)} style={{ width: 16, height: 16, cursor: 'pointer' }} />
             <strong style={{ color: '#0D4A5C' }}>{j.name}</strong>
             <span style={{ background: COLORS[j.status][0], color: COLORS[j.status][1], borderRadius: 6, padding: '2px 8px', fontSize: 12, fontWeight: 600 }}>{j.status}</span>
             <span style={{ fontSize: 12, color: '#6B7280' }}>{count(j).v} visuel{count(j).v > 1 ? 's' : ''} · {count(j).l} logo{count(j).l > 1 ? 's' : ''}{j.cost ? ` · ${j.cost.toFixed(3)} $` : ''}</span>
@@ -352,16 +373,25 @@ export default function LogoBatch() {
             {j.outs.length > 0 && <span style={{ fontSize: 12, color: '#166534' }}>✓ {j.outs.length} fichier{j.outs.length > 1 ? 's' : ''} {j.outs.every(o => o.saved) ? 'enregistré(s) dans le dossier' : 'prêt(s) (ZIP)'}</span>}
             {j.error && <span style={{ fontSize: 12, color: j.status === 'ok' ? '#B45309' : '#991B1B' }}>⚠ {j.error}</span>}
             <div style={{ flex: 1 }} />
-            {!busy && (j.status === 'ok' || j.status === 'erreur') && <button onClick={() => run([j.id])} style={small}>↻ Relancer</button>}
+            {!busy && (j.status === 'ok' || j.status === 'erreur') && <button onClick={() => run([j.id])} style={small} title="Refaire tous les visuels de ce dossier">↻ Refaire le dossier</button>}
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
             {j.files.map((f, i) => (
-              <button key={i} disabled={busy || j.status === 'en cours'} onClick={() => toggle(j.id, i)} title={`${f.name} · ${j.dims[i]}\nCliquer pour en faire ${j.isVisual[i] ? 'un logo' : 'un visuel'}`}
+              <div key={i} style={{ position: 'relative' }}>
+              {j.isVisual[i] && (
+                <label title={isDone(j, i) ? 'Déjà corrigé : cocher pour le refaire' : 'Cocher pour le traiter'}
+                  style={{ position: 'absolute', top: 3, left: 3, zIndex: 1, background: 'rgba(255,255,255,0.9)', borderRadius: 4, padding: '0 3px', display: 'flex', alignItems: 'center', gap: 2, fontSize: 10, cursor: 'pointer' }}>
+                  <input type="checkbox" disabled={busy} checked={j.sel[i]} onChange={e => select(j.id, i, e.target.checked)} style={{ margin: 0 }} />
+                  {isDone(j, i) && <span style={{ color: '#166534', fontWeight: 700 }}>✓</span>}
+                </label>
+              )}
+              <button disabled={busy || j.status === 'en cours'} onClick={() => toggle(j.id, i)} title={`${f.name} · ${j.dims[i]}\nCliquer pour en faire ${j.isVisual[i] ? 'un logo' : 'un visuel'}`}
                 style={{ padding: 0, border: `2px solid ${j.isVisual[i] ? '#0D4A5C' : '#F59E0B'}`, borderRadius: 8, background: '#fff', cursor: busy ? 'default' : 'pointer', overflow: 'hidden', width: 96 }}>
                 <img src={j.thumbs[i]} alt="" style={{ width: 96, height: 72, objectFit: 'contain', background: '#F3F4F6', display: 'block' }} />
                 <div style={{ fontSize: 10, fontWeight: 700, color: '#fff', background: j.isVisual[i] ? '#0D4A5C' : '#F59E0B', padding: '1px 0' }}>{j.isVisual[i] ? 'VISUEL' : 'LOGO'}</div>
                 <div style={{ fontSize: 9, color: '#6B7280', padding: '1px 2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{f.name}</div>
               </button>
+              </div>
             ))}
           </div>
           {j.logos.length > 0 && (
