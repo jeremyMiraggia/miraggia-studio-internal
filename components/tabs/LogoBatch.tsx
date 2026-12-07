@@ -1,10 +1,12 @@
 'use client'
 /**
  * Onglet 🏷 Logo — mode BATCH.
- * On dépose un dossier qui contient un sous-dossier par visuel. Dans chaque sous-dossier : le visuel
- * (la plus grande image) + les photos zoomées des vrais logos. Pour chaque logo : Gemini le localise sur le
- * visuel, Gemini Pro Image le redessine sur un recadrage, puis seule la zone du logo est recollée (bords adoucis).
- * Le résultat <visuel>_logos_corriges.jpg est écrit dans le sous-dossier (Chrome / Edge), sinon proposé en ZIP.
+ * On dépose un dossier qui contient des sous-dossiers. Dans chaque sous-dossier : UN OU PLUSIEURS visuels + les photos
+ * zoomées des vrais logos (communs à tous les visuels du dossier). Tri automatique visuel / logo (modifiable d'un clic) :
+ * nom contenant « logo » → logo ; sinon images de mêmes dimensions que la plus grande → visuels ; sinon la plus grande = le visuel.
+ * Pour chaque visuel et chaque logo : Gemini le localise, Gemini Pro Image le redessine sur un recadrage, puis seule la
+ * zone du logo est recollée (bords adoucis). Chaque <visuel>_logos_corriges.jpg est écrit dans le sous-dossier
+ * (Chrome / Edge), sinon proposé en ZIP. Un logo absent d'un visuel est simplement sauté pour ce visuel.
  */
 import { useRef, useState } from 'react'
 import { upload } from '@vercel/blob/client'
@@ -14,11 +16,32 @@ const IMG_RE = /\.(jpe?g|png|webp)$/i
 const OUT_SUFFIX = '_logos_corriges'
 const CONCURRENCY = 2
 
-type LogoLog = { ref: string; description?: string; before?: string; after?: string; error?: string }
+type LogoLog = { visual: string; ref: string; description?: string; before?: string; after?: string; error?: string; skipped?: boolean }
+type Out = { visual: string; name: string; blob: Blob; saved: boolean }
 type Job = {
   id: number; name: string; dir?: FileSystemDirectoryHandle; files: File[]
-  status: 'attente' | 'en cours' | 'ok' | 'erreur'; step?: string; visual?: string
-  logos: LogoLog[]; cost: number; out?: Blob; outName?: string; saved?: boolean; error?: string
+  isVisual: boolean[]; thumbs: string[]; dims: string[]
+  status: 'attente' | 'en cours' | 'ok' | 'erreur'; step?: string
+  logos: LogoLog[]; cost: number; outs: Out[]; error?: string
+}
+
+/** Tri visuel / logo d'un dossier (true = visuel). */
+function classify(files: File[], sizes: { w: number; h: number }[]): boolean[] {
+  const n = files.length
+  const named = files.map(f => /logo/i.test(f.name))
+  if (named.some(Boolean) && !named.every(Boolean)) return named.map(x => !x)
+  const area = sizes.map(s => s.w * s.h), maxA = Math.max(...area)
+  const big = (i: number) => area[i] >= 0.25 * maxA
+  const top = area.indexOf(maxA)
+  const groupBy = (key: (i: number) => string) => {
+    const g = new Map<string, number[]>()
+    for (let i = 0; i < n; i++) if (big(i)) g.set(key(i), [...(g.get(key(i)) ?? []), i])
+    // le groupe doit contenir la plus grande image (sinon deux photos de logo de même taille passeraient pour des visuels)
+    return [...g.values()].filter(v => v.length >= 2 && v.length < n && v.includes(top)).sort((a, b) => b.length - a.length)[0]
+  }
+  const grp = groupBy(i => `${sizes[i].w}x${sizes[i].h}`) ?? groupBy(i => (sizes[i].w / sizes[i].h).toFixed(2))
+  if (grp) return Array.from({ length: n }, (_, i) => grp.includes(i))
+  return Array.from({ length: n }, (_, i) => i === top)
 }
 
 /* ---------------- lecture des dossiers ---------------- */
@@ -94,11 +117,16 @@ export default function LogoBatch() {
     setJobs(jobsRef.current)
   }
 
-  const setFolders = (list: { name: string; dir?: FileSystemDirectoryHandle; files: File[] }[], hs: FileSystemDirectoryHandle[]) => {
-    const js: Job[] = list
-      .filter(f => f.files.length >= 2)
-      .sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true }))
-      .map((f, i) => ({ id: i, name: f.name, dir: f.dir, files: f.files, status: 'attente', logos: [], cost: 0 }))
+  const setFolders = async (list: { name: string; dir?: FileSystemDirectoryHandle; files: File[] }[], hs: FileSystemDirectoryHandle[]) => {
+    for (const j of jobsRef.current) j.thumbs.forEach(u => URL.revokeObjectURL(u))
+    const sorted = list.filter(f => f.files.length >= 2).sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true }))
+    const js: Job[] = []
+    for (const [i, f] of sorted.entries()) {
+      const files = [...f.files].sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true }))
+      const sizes = await Promise.all(files.map(async x => { const b = await loadBitmap(x); const s = { w: b.width, h: b.height }; b.close(); return s }))
+      js.push({ id: i, name: f.name, dir: f.dir, files, isVisual: classify(files, sizes), thumbs: files.map(x => URL.createObjectURL(x)),
+        dims: sizes.map(s => `${s.w}×${s.h}`), status: 'attente', logos: [], cost: 0, outs: [] })
+    }
     const ignored = list.filter(f => f.files.length < 2).map(f => f.name)
     jobsRef.current = js; setJobs(js); setRoots(hs)
     setError(!js.length ? 'Aucun dossier exploitable : il faut dans chaque dossier le visuel + au moins une photo de logo.'
@@ -121,7 +149,7 @@ export default function LogoBatch() {
         else if (entries[k]?.isDirectory) await readEntry(entries[k], '', acc)
       }
       if (!acc.length) { setError('Dépose un dossier (pas des fichiers isolés).'); return }
-      setFolders(acc, hs)
+      await setFolders(acc, hs)
     } catch (err: any) { setError(`Lecture du dossier : ${err?.message ?? err}`) }
   }
 
@@ -130,87 +158,111 @@ export default function LogoBatch() {
       const dir: FileSystemDirectoryHandle = await (window as any).showDirectoryPicker({ mode: 'readwrite' })
       const acc: { name: string; dir?: FileSystemDirectoryHandle; files: File[] }[] = []
       await readHandle(dir, '', acc)
-      setFolders(acc, [dir])
+      await setFolders(acc, [dir])
     } catch (err: any) { if (err?.name !== 'AbortError') setError(`Lecture du dossier : ${err?.message ?? err}`) }
   }
 
   /* ---------------- traitement d'un dossier ---------------- */
   const processJob = async (job: Job, writable: boolean) => {
-    patch(job.id, { status: 'en cours', step: 'Lecture des images…', logos: [], cost: 0, error: undefined, out: undefined, saved: false })
+    patch(job.id, { status: 'en cours', step: 'Lecture des images…', logos: [], cost: 0, error: undefined, outs: [] })
     try {
-      const bms = await Promise.all(job.files.map(f => loadBitmap(f)))
-      const vi = bms.reduce((b, bm, i) => (bm.width * bm.height > bms[b].width * bms[b].height ? i : b), 0)
-      const visualFile = job.files[vi], vb = bms[vi]
-      const refs = job.files.map((f, i) => ({ f, bm: bms[i] })).filter((_, i) => i !== vi)
-      patch(job.id, { visual: visualFile.name })
-      const W = vb.width, H = vb.height
-      const main = canvasOf(W, H), mctx = main.getContext('2d')!
-      mctx.drawImage(vb, 0, 0)
+      const cur = jobsRef.current.find(j => j.id === job.id)!
+      const visuals = cur.files.filter((_, i) => cur.isVisual[i])
+      const refs = cur.files.filter((_, i) => !cur.isVisual[i])
+      if (!visuals.length) throw new Error('Aucun visuel : clique sur une vignette pour la marquer « visuel ».')
+      if (!refs.length) throw new Error('Aucun logo : clique sur une vignette pour la marquer « logo ».')
+      // chaque logo n'est envoyé qu'une fois pour tous les visuels du dossier
+      const refUrls = new Map<File, Promise<string>>()
+      const refUrl = (f: File) => {
+        let p = refUrls.get(f)
+        if (!p) { p = loadBitmap(f).then(bm => toBlob(scaled(bm, 1536), 'image/jpeg', 0.92)).then(b => up(b, 'logo.jpg')); refUrls.set(f, p) }
+        return p
+      }
+      let failures = 0
 
-      for (const [k, ref] of refs.entries()) {
-        const log: LogoLog = { ref: ref.f.name }
-        const pushLog = () => patch(job.id, j => ({ logos: [...j.logos.filter(l => l.ref !== log.ref), { ...log }] }))
-        const tag = `logo ${k + 1}/${refs.length} (${ref.f.name})`
-        try {
-          patch(job.id, { step: `${tag} : envoi…` })
-          const [visualUrl, refUrl] = await Promise.all([
-            toBlob(scaled(main, 2048), 'image/jpeg', 0.9).then(b => up(b, 'visuel.jpg')),
-            toBlob(scaled(ref.bm, 1536), 'image/jpeg', 0.92).then(b => up(b, 'logo.jpg')),
-          ])
-          patch(job.id, { step: `${tag} : localisation…` })
-          const loc = await api({ action: 'locate', visualUrl, refUrl })
-          patch(job.id, j => ({ cost: j.cost + (loc.cost ?? 0) }))
-          log.description = loc.description
-          const [nx0, ny0, nx1, ny1] = loc.box as number[]
-          const x0 = nx0 * W, y0 = ny0 * H, x1 = nx1 * W, y1 = ny1 * H, bw = x1 - x0, bh = y1 - y0
-          if (bw < 2 || bh < 2) throw new Error('zone du logo vide')
-          const side = Math.round(Math.min(Math.max(4 * Math.max(bw, bh), 400), W, H))
-          const L = Math.round(Math.min(Math.max((x0 + x1) / 2 - side / 2, 0), W - side))
-          const T = Math.round(Math.min(Math.max((y0 + y1) / 2 - side / 2, 0), H - side))
-          const pad = 0.25 * Math.max(bw, bh) + 6
-          const zx = Math.max(0, Math.round(x0 - 2 * pad)), zy = Math.max(0, Math.round(y0 - 2 * pad))
-          const zw = Math.min(W - zx, Math.round(bw + 4 * pad)), zh = Math.min(H - zy, Math.round(bh + 4 * pad))
-          log.before = thumb(main, zx, zy, zw, zh); pushLog()
+      for (const [vi, visualFile] of visuals.entries()) {
+        const vtag = visuals.length > 1 ? `visuel ${vi + 1}/${visuals.length} · ` : ''
+        const vb = await loadBitmap(visualFile)
+        const W = vb.width, H = vb.height
+        const main = canvasOf(W, H), mctx = main.getContext('2d')!
+        mctx.drawImage(vb, 0, 0); vb.close()
+        let fixed = 0
 
-          patch(job.id, { step: `${tag} : correction Gemini (30 s à 1 min)…` })
-          const crop = canvasOf(1024, 1024)
-          crop.getContext('2d')!.drawImage(main, L, T, side, side, 0, 0, 1024, 1024)
-          const cropUrl = await up(await toBlob(crop, 'image/jpeg', 0.95), 'crop.jpg')
-          const ed = await api({ action: 'edit', cropUrl, refUrl })
-          patch(job.id, j => ({ cost: j.cost + (ed.cost ?? 0) }))
-          const edited = await loadBitmap(await fetch(ed.image).then(r => r.blob()))
+        for (const [k, ref] of refs.entries()) {
+          const log: LogoLog = { visual: visualFile.name, ref: ref.name }
+          const pushLog = () => patch(job.id, j => ({ logos: [...j.logos.filter(l => !(l.visual === log.visual && l.ref === log.ref)), { ...log }] }))
+          const tag = `${vtag}logo ${k + 1}/${refs.length} (${ref.name})`
+          try {
+            patch(job.id, { step: `${tag} : envoi…` })
+            const [visualUrl, rUrl] = await Promise.all([
+              toBlob(scaled(main, 2048), 'image/jpeg', 0.9).then(b => up(b, 'visuel.jpg')),
+              refUrl(ref),
+            ])
+            patch(job.id, { step: `${tag} : localisation…` })
+            let loc: any
+            try { loc = await api({ action: 'locate', visualUrl, refUrl: rUrl }) } catch (e: any) {
+              if (e?.cost) patch(job.id, j => ({ cost: j.cost + e.cost }))
+              if (/introuvable/i.test(e?.message ?? '')) { log.skipped = true; pushLog(); continue }
+              throw Object.assign(e, { cost: 0 })
+            }
+            patch(job.id, j => ({ cost: j.cost + (loc.cost ?? 0) }))
+            log.description = loc.description
+            const [nx0, ny0, nx1, ny1] = loc.box as number[]
+            const x0 = nx0 * W, y0 = ny0 * H, x1 = nx1 * W, y1 = ny1 * H, bw = x1 - x0, bh = y1 - y0
+            if (bw < 2 || bh < 2) throw new Error('zone du logo vide')
+            const side = Math.round(Math.min(Math.max(4 * Math.max(bw, bh), 400), W, H))
+            const L = Math.round(Math.min(Math.max((x0 + x1) / 2 - side / 2, 0), W - side))
+            const T = Math.round(Math.min(Math.max((y0 + y1) / 2 - side / 2, 0), H - side))
+            const pad = 0.25 * Math.max(bw, bh) + 6
+            const zx = Math.max(0, Math.round(x0 - 2 * pad)), zy = Math.max(0, Math.round(y0 - 2 * pad))
+            const zw = Math.min(W - zx, Math.round(bw + 4 * pad)), zh = Math.min(H - zy, Math.round(bh + 4 * pad))
+            log.before = thumb(main, zx, zy, zw, zh); pushLog()
 
-          // recollage : seule la boîte du logo (élargie) est reprise, bords adoucis
-          const tmp = canvasOf(side, side), tctx = tmp.getContext('2d')!
-          tctx.drawImage(edited, 0, 0, side, side)
-          const mask = canvasOf(side, side), mk = mask.getContext('2d')!
-          mk.filter = `blur(${Math.max(3, pad / 4)}px)`
-          mk.fillStyle = '#fff'
-          mk.fillRect(x0 - L - pad, y0 - T - pad, bw + 2 * pad, bh + 2 * pad)
-          tctx.globalCompositeOperation = 'destination-in'
-          tctx.drawImage(mask, 0, 0)
-          mctx.drawImage(tmp, L, T)
-          log.after = thumb(main, zx, zy, zw, zh); pushLog()
-        } catch (e: any) {
-          if (e?.cost) patch(job.id, j => ({ cost: j.cost + e.cost }))
-          log.error = e?.message ?? String(e); pushLog()
+            patch(job.id, { step: `${tag} : correction Gemini (30 s à 1 min)…` })
+            const crop = canvasOf(1024, 1024)
+            crop.getContext('2d')!.drawImage(main, L, T, side, side, 0, 0, 1024, 1024)
+            const cropUrl = await up(await toBlob(crop, 'image/jpeg', 0.95), 'crop.jpg')
+            const ed = await api({ action: 'edit', cropUrl, refUrl: rUrl })
+            patch(job.id, j => ({ cost: j.cost + (ed.cost ?? 0) }))
+            const edited = await loadBitmap(await fetch(ed.image).then(r => r.blob()))
+
+            // recollage : seule la boîte du logo (élargie) est reprise, bords adoucis
+            const tmp = canvasOf(side, side), tctx = tmp.getContext('2d')!
+            tctx.drawImage(edited, 0, 0, side, side)
+            const mask = canvasOf(side, side), mk = mask.getContext('2d')!
+            mk.filter = `blur(${Math.max(3, pad / 4)}px)`
+            mk.fillStyle = '#fff'
+            mk.fillRect(x0 - L - pad, y0 - T - pad, bw + 2 * pad, bh + 2 * pad)
+            tctx.globalCompositeOperation = 'destination-in'
+            tctx.drawImage(mask, 0, 0)
+            mctx.drawImage(tmp, L, T)
+            log.after = thumb(main, zx, zy, zw, zh); pushLog()
+            fixed++
+          } catch (e: any) {
+            if (e?.cost) patch(job.id, j => ({ cost: j.cost + e.cost }))
+            log.error = e?.message ?? String(e); pushLog(); failures++
+          }
         }
+
+        if (!fixed) continue
+        patch(job.id, { step: `${vtag}enregistrement…` })
+        const outName = visualFile.name.replace(/\.[^.]+$/, '') + OUT_SUFFIX + '.jpg'
+        const blob = await toBlob(main, 'image/jpeg', 0.95)
+        let saved = false
+        if (writable && job.dir) {
+          try {
+            const fh = await job.dir.getFileHandle(outName, { create: true })
+            const w = await (fh as any).createWritable(); await w.write(blob); await w.close()
+            saved = true
+          } catch { /* repli : téléchargement */ }
+        }
+        patch(job.id, j => ({ outs: [...j.outs, { visual: visualFile.name, name: outName, blob, saved }] }))
       }
 
-      const okCount = jobsRef.current.find(j => j.id === job.id)!.logos.filter(l => l.after).length
-      if (!okCount) throw new Error('Aucun logo corrigé.')
-      patch(job.id, { step: 'Enregistrement…' })
-      const outName = visualFile.name.replace(/\.[^.]+$/, '') + OUT_SUFFIX + '.jpg'
-      const out = await toBlob(main, 'image/jpeg', 0.95)
-      let saved = false
-      if (writable && job.dir) {
-        try {
-          const fh = await job.dir.getFileHandle(outName, { create: true })
-          const w = await (fh as any).createWritable(); await w.write(out); await w.close()
-          saved = true
-        } catch { /* repli : téléchargement */ }
-      }
-      patch(job.id, { status: 'ok', step: undefined, out, outName, saved })
+      const outs = jobsRef.current.find(j => j.id === job.id)!.outs
+      if (!outs.length) throw new Error('Aucun logo corrigé.')
+      const partial = outs.length < visuals.length || failures > 0
+      patch(job.id, { status: 'ok', step: undefined, error: partial ? `${outs.length}/${visuals.length} visuel(s) corrigé(s)${failures ? `, ${failures} logo(s) en erreur` : ''}` : undefined })
     } catch (e: any) {
       patch(job.id, { status: 'erreur', step: undefined, error: e?.message ?? String(e) })
     }
@@ -233,7 +285,7 @@ export default function LogoBatch() {
 
   const downloadZip = async () => {
     const zip = new JSZip()
-    for (const j of jobsRef.current) if (j.out && j.outName) zip.file(`${j.name}/${j.outName}`, j.out)
+    for (const j of jobsRef.current) for (const o of j.outs) zip.file(`${j.name}/${o.name}`, o.blob)
     const b = await zip.generateAsync({ type: 'blob' })
     const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'logos_corriges.zip'; a.click()
     setTimeout(() => URL.revokeObjectURL(a.href), 5000)
@@ -244,19 +296,23 @@ export default function LogoBatch() {
   const btn = (bg: string): React.CSSProperties => ({ background: bg, color: '#fff', border: 'none', borderRadius: 8, padding: '8px 14px', fontSize: 13, fontWeight: 600, cursor: 'pointer' })
   const small: React.CSSProperties = { padding: '4px 8px', borderRadius: 6, border: '1px solid #D1D5DB', fontSize: 12, cursor: 'pointer', background: '#fff' }
   const COLORS: Record<Job['status'], [string, string]> = { attente: ['#F3F4F6', '#374151'], 'en cours': ['#E8F2F5', '#0D4A5C'], ok: ['#DCFCE7', '#166534'], erreur: ['#FEE2E2', '#991B1B'] }
-  const nbLogos = jobs.reduce((s, j) => s + j.files.length - 1, 0)
+  const count = (j: Job) => { const v = j.isVisual.filter(Boolean).length; return { v, l: j.files.length - v } }
+  const nbVisuals = jobs.reduce((s, j) => s + count(j).v, 0)
+  const nbLogos = jobs.reduce((s, j) => { const c = count(j); return s + c.v * c.l }, 0)
+  const toggle = (id: number, i: number) => patch(id, j => ({ isVisual: j.isVisual.map((x, k) => (k === i ? !x : x)) }))
   const totalCost = jobs.reduce((s, j) => s + j.cost, 0)
   const done = jobs.filter(j => j.status === 'ok' || j.status === 'erreur').length
-  const anyOut = jobs.some(j => j.out)
-  const unsaved = jobs.some(j => j.out && !j.saved)
+  const anyOut = jobs.some(j => j.outs.length)
+  const unsaved = jobs.some(j => j.outs.some(o => !o.saved))
 
   return (
     <div>
       <p style={{ fontSize: 13, color: '#6B7280', margin: '0 0 16px' }}>
-        Dépose le dossier qui contient <strong>un sous-dossier par visuel</strong>. Dans chaque sous-dossier : le visuel (la plus grande image)
-        et les <strong>photos zoomées des vrais logos</strong> (une par logo à corriger). Pour chaque logo, Gemini le retrouve sur le visuel et le redessine ;
-        seule la zone du logo est recollée, le reste de l&apos;image ne bouge pas. Le résultat <code>…{OUT_SUFFIX}.jpg</code> est enregistré dans chaque sous-dossier
-        (Chrome / Edge), sinon proposé en ZIP. Compter ~0,14 $ par logo.
+        Dépose le dossier qui contient <strong>des sous-dossiers</strong>. Dans chaque sous-dossier : <strong>un ou plusieurs visuels</strong>
+        et les <strong>photos zoomées des vrais logos</strong> (les mêmes logos sont corrigés sur tous les visuels du dossier). Le tri visuel / logo est automatique
+        (nom contenant « logo », sinon images de mêmes dimensions = visuels, sinon la plus grande) : <strong>clique sur une vignette pour changer son rôle</strong>.
+        Seule la zone du logo est recollée, le reste de l&apos;image ne bouge pas. Chaque <code>…{OUT_SUFFIX}.jpg</code> est enregistré dans le sous-dossier
+        (Chrome / Edge), sinon proposé en ZIP. Compter ~0,14 $ par logo et par visuel.
       </p>
 
       <div style={box}>
@@ -272,7 +328,7 @@ export default function LogoBatch() {
         {jobs.length > 0 && (
           <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 12 }}>
             <span style={{ fontSize: 13, color: '#374151' }}>
-              {jobs.length} dossier{jobs.length > 1 ? 's' : ''} · {nbLogos} logo{nbLogos > 1 ? 's' : ''} · ≈ {(nbLogos * 0.14).toFixed(2)} $ estimé
+              {jobs.length} dossier{jobs.length > 1 ? 's' : ''} · {nbVisuals} visuel{nbVisuals > 1 ? 's' : ''} · {nbLogos} correction{nbLogos > 1 ? 's' : ''} de logo · ≈ {(nbLogos * 0.14).toFixed(2)} $ estimé
               {roots.length ? ' · écriture dans les dossiers' : ' · résultats en ZIP'}
               {totalCost > 0 && <> · <strong>{totalCost.toFixed(3)} $ dépensés</strong></>}
             </span>
@@ -291,18 +347,29 @@ export default function LogoBatch() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <strong style={{ color: '#0D4A5C' }}>{j.name}</strong>
             <span style={{ background: COLORS[j.status][0], color: COLORS[j.status][1], borderRadius: 6, padding: '2px 8px', fontSize: 12, fontWeight: 600 }}>{j.status}</span>
-            <span style={{ fontSize: 12, color: '#6B7280' }}>{j.visual ? `visuel : ${j.visual}` : `${j.files.length} images`}{j.cost ? ` · ${j.cost.toFixed(3)} $` : ''}</span>
+            <span style={{ fontSize: 12, color: '#6B7280' }}>{count(j).v} visuel{count(j).v > 1 ? 's' : ''} · {count(j).l} logo{count(j).l > 1 ? 's' : ''}{j.cost ? ` · ${j.cost.toFixed(3)} $` : ''}</span>
             {j.step && <span style={{ fontSize: 12, color: '#0D4A5C' }}>{j.step}</span>}
-            {j.status === 'ok' && <span style={{ fontSize: 12, color: '#166534' }}>{j.saved ? `✓ ${j.outName} enregistré dans le dossier` : `✓ ${j.outName} prêt (ZIP)`}</span>}
-            {j.error && <span style={{ fontSize: 12, color: '#991B1B' }}>⚠ {j.error}</span>}
+            {j.outs.length > 0 && <span style={{ fontSize: 12, color: '#166534' }}>✓ {j.outs.length} fichier{j.outs.length > 1 ? 's' : ''} {j.outs.every(o => o.saved) ? 'enregistré(s) dans le dossier' : 'prêt(s) (ZIP)'}</span>}
+            {j.error && <span style={{ fontSize: 12, color: j.status === 'ok' ? '#B45309' : '#991B1B' }}>⚠ {j.error}</span>}
             <div style={{ flex: 1 }} />
             {!busy && (j.status === 'ok' || j.status === 'erreur') && <button onClick={() => run([j.id])} style={small}>↻ Relancer</button>}
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+            {j.files.map((f, i) => (
+              <button key={i} disabled={busy || j.status === 'en cours'} onClick={() => toggle(j.id, i)} title={`${f.name} · ${j.dims[i]}\nCliquer pour en faire ${j.isVisual[i] ? 'un logo' : 'un visuel'}`}
+                style={{ padding: 0, border: `2px solid ${j.isVisual[i] ? '#0D4A5C' : '#F59E0B'}`, borderRadius: 8, background: '#fff', cursor: busy ? 'default' : 'pointer', overflow: 'hidden', width: 96 }}>
+                <img src={j.thumbs[i]} alt="" style={{ width: 96, height: 72, objectFit: 'contain', background: '#F3F4F6', display: 'block' }} />
+                <div style={{ fontSize: 10, fontWeight: 700, color: '#fff', background: j.isVisual[i] ? '#0D4A5C' : '#F59E0B', padding: '1px 0' }}>{j.isVisual[i] ? 'VISUEL' : 'LOGO'}</div>
+                <div style={{ fontSize: 9, color: '#6B7280', padding: '1px 2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{f.name}</div>
+              </button>
+            ))}
           </div>
           {j.logos.length > 0 && (
             <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginTop: 10 }}>
               {j.logos.map(l => (
-                <div key={l.ref} style={{ fontSize: 11, color: '#6B7280' }}>
-                  <div style={{ marginBottom: 4 }}>{l.ref}{l.description ? ` — ${l.description}` : ''}</div>
+                <div key={`${l.visual}|${l.ref}`} style={{ fontSize: 11, color: '#6B7280' }}>
+                  <div style={{ marginBottom: 4 }}>{count(j).v > 1 && <strong>{l.visual} · </strong>}{l.ref}{l.description ? ` — ${l.description}` : ''}</div>
+                  {l.skipped && <div style={{ color: '#6B7280' }}>— logo absent de ce visuel, sauté</div>}
                   <div style={{ display: 'flex', gap: 4 }}>
                     {l.before && <img src={l.before} alt="avant" title="avant" style={{ borderRadius: 4, maxHeight: 180 }} />}
                     {l.after && <img src={l.after} alt="après" title="après" style={{ borderRadius: 4, maxHeight: 180, outline: '2px solid #22C55E' }} />}
