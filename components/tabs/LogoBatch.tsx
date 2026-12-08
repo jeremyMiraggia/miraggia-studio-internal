@@ -16,7 +16,15 @@ const IMG_RE = /\.(jpe?g|png|webp)$/i
 const OUT_SUFFIX = '_logos_corriges'
 const stem = (name: string) => name.replace(/\.[^.]+$/, '')
 /** Fichier déjà corrigé par le batch (…_logos_corriges.jpg) : c'est un visuel, qu'on peut recorriger. */
-const isOutput = (name: string) => stem(name).endsWith(OUT_SUFFIX)
+const OUT_RE = new RegExp(`^(.*)${OUT_SUFFIX}(?:_(\d+))?$`)
+/** Fichier déjà corrigé par le batch (…_logos_corriges.jpg, …_logos_corriges_2.jpg…) : c'est un visuel, qu'on peut recorriger. */
+const isOutput = (name: string) => OUT_RE.test(stem(name))
+/** Nom de l'original et numéro de version : X → [X, 0] ; X_logos_corriges → [X, 1] ; X_logos_corriges_3 → [X, 3]. */
+const version = (name: string): [string, number] => {
+  const m = stem(name).match(OUT_RE)
+  return m ? [m[1], m[2] ? +m[2] : 1] : [stem(name), 0]
+}
+const outFileName = (base: string, n: number) => `${base}${OUT_SUFFIX}${n > 1 ? `_${n}` : ''}.jpg`
 const CONCURRENCY = 2
 
 type LogoLog = { visual: string; ref: string; description?: string; before?: string; after?: string; error?: string; skipped?: boolean }
@@ -129,9 +137,10 @@ export default function LogoBatch() {
       const files = [...f.files].sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true }))
       const sizes = await Promise.all(files.map(async x => { const b = await loadBitmap(x); const s = { w: b.width, h: b.height }; b.close(); return s }))
       const isVisual = classify(files, sizes)
-      // si l'original et sa version corrigée sont tous les deux là : seule la version corrigée est cochée
-      const corrected = new Set(files.filter(x => isOutput(x.name)).map(x => stem(x.name).slice(0, -OUT_SUFFIX.length)))
-      const sel = isVisual.map((v, k) => v && !corrected.has(stem(files[k].name)))
+      // plusieurs versions du même visuel (original, _logos_corriges, _logos_corriges_2…) : seule la plus récente est cochée
+      const latest = new Map<string, number>()
+      for (const x of files) { const [b, n] = version(x.name); latest.set(b, Math.max(latest.get(b) ?? -1, n)) }
+      const sel = isVisual.map((v, k) => { const [b, n] = version(files[k].name); return v && latest.get(b) === n })
       js.push({ id: i, name: f.name, dir: f.dir, files, isVisual, sel, thumbs: files.map(x => URL.createObjectURL(x)),
         dims: sizes.map(s => `${s.w}×${s.h}`), status: 'attente', logos: [], cost: 0, outs: [] })
     }
@@ -258,8 +267,17 @@ export default function LogoBatch() {
 
         if (!fixed) continue
         patch(job.id, { step: `${vtag}enregistrement…` })
-        // un visuel déjà corrigé est réécrit sous son propre nom (pas de double suffixe)
-        const outName = (isOutput(visualFile.name) ? stem(visualFile.name) : stem(visualFile.name) + OUT_SUFFIX) + '.jpg'
+        // jamais d'écrasement : X_logos_corriges.jpg, puis X_logos_corriges_2.jpg, _3…
+        const [base] = version(visualFile.name)
+        const taken = new Set([...cur.files.map(f => stem(f.name)), ...jobsRef.current.find(j => j.id === job.id)!.outs.map(o => stem(o.name))])
+        const exists = async (name: string) => {
+          if (taken.has(stem(name))) return true
+          if (!writable || !job.dir) return false
+          try { await job.dir.getFileHandle(name); return true } catch { return false }
+        }
+        let n = 1
+        while (await exists(outFileName(base, n))) n++
+        const outName = outFileName(base, n)
         const blob = await toBlob(main, 'image/jpeg', 0.95)
         let saved = false
         if (writable && job.dir) {
