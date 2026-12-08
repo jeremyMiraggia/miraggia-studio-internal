@@ -14,6 +14,9 @@ import JSZip from 'jszip'
 
 const IMG_RE = /\.(jpe?g|png|webp)$/i
 const OUT_SUFFIX = '_logos_corriges'
+const stem = (name: string) => name.replace(/\.[^.]+$/, '')
+/** Fichier déjà corrigé par le batch (…_logos_corriges.jpg) : c'est un visuel, qu'on peut recorriger. */
+const isOutput = (name: string) => stem(name).endsWith(OUT_SUFFIX)
 const CONCURRENCY = 2
 
 type LogoLog = { visual: string; ref: string; description?: string; before?: string; after?: string; error?: string; skipped?: boolean }
@@ -28,7 +31,8 @@ type Job = {
 /** Tri visuel / logo d'un dossier (true = visuel). */
 function classify(files: File[], sizes: { w: number; h: number }[]): boolean[] {
   const n = files.length
-  const named = files.map(f => /logo/i.test(f.name))
+  // « _logos_corriges » contient « logo » : on l'ignore pour ne pas prendre un visuel corrigé pour un logo
+  const named = files.map(f => !isOutput(f.name) && /logo/i.test(f.name))
   if (named.some(Boolean) && !named.every(Boolean)) return named.map(x => !x)
   const area = sizes.map(s => s.w * s.h), maxA = Math.max(...area)
   const big = (i: number) => area[i] >= 0.25 * maxA
@@ -49,7 +53,7 @@ function classify(files: File[], sizes: { w: number; h: number }[]): boolean[] {
 async function readHandle(dir: FileSystemDirectoryHandle, path: string, acc: { name: string; dir?: FileSystemDirectoryHandle; files: File[] }[]) {
   const files: File[] = []
   for await (const h of (dir as any).values() as AsyncIterable<FileSystemHandle>) {
-    if (h.kind === 'file' && IMG_RE.test(h.name) && !h.name.includes(OUT_SUFFIX)) files.push(await (h as FileSystemFileHandle).getFile())
+    if (h.kind === 'file' && IMG_RE.test(h.name)) files.push(await (h as FileSystemFileHandle).getFile())
     else if (h.kind === 'directory') await readHandle(h as FileSystemDirectoryHandle, path ? `${path}/${h.name}` : h.name, acc)
   }
   if (files.length) acc.push({ name: path || dir.name, dir, files })
@@ -64,7 +68,7 @@ const entryList = (e: any) => new Promise<any[]>((res, rej) => {
 async function readEntry(dir: any, path: string, acc: { name: string; files: File[] }[]) {
   const files: File[] = []
   for (const e of await entryList(dir)) {
-    if (e.isFile && IMG_RE.test(e.name) && !e.name.includes(OUT_SUFFIX)) files.push(await entryFile(e))
+    if (e.isFile && IMG_RE.test(e.name)) files.push(await entryFile(e))
     else if (e.isDirectory) await readEntry(e, path ? `${path}/${e.name}` : e.name, acc)
   }
   if (files.length) acc.push({ name: path || dir.name, files })
@@ -125,7 +129,10 @@ export default function LogoBatch() {
       const files = [...f.files].sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true }))
       const sizes = await Promise.all(files.map(async x => { const b = await loadBitmap(x); const s = { w: b.width, h: b.height }; b.close(); return s }))
       const isVisual = classify(files, sizes)
-      js.push({ id: i, name: f.name, dir: f.dir, files, isVisual, sel: [...isVisual], thumbs: files.map(x => URL.createObjectURL(x)),
+      // si l'original et sa version corrigée sont tous les deux là : seule la version corrigée est cochée
+      const corrected = new Set(files.filter(x => isOutput(x.name)).map(x => stem(x.name).slice(0, -OUT_SUFFIX.length)))
+      const sel = isVisual.map((v, k) => v && !corrected.has(stem(files[k].name)))
+      js.push({ id: i, name: f.name, dir: f.dir, files, isVisual, sel, thumbs: files.map(x => URL.createObjectURL(x)),
         dims: sizes.map(s => `${s.w}×${s.h}`), status: 'attente', logos: [], cost: 0, outs: [] })
     }
     const ignored = list.filter(f => f.files.length < 2).map(f => f.name)
@@ -251,7 +258,8 @@ export default function LogoBatch() {
 
         if (!fixed) continue
         patch(job.id, { step: `${vtag}enregistrement…` })
-        const outName = visualFile.name.replace(/\.[^.]+$/, '') + OUT_SUFFIX + '.jpg'
+        // un visuel déjà corrigé est réécrit sous son propre nom (pas de double suffixe)
+        const outName = (isOutput(visualFile.name) ? stem(visualFile.name) : stem(visualFile.name) + OUT_SUFFIX) + '.jpg'
         const blob = await toBlob(main, 'image/jpeg', 0.95)
         let saved = false
         if (writable && job.dir) {
