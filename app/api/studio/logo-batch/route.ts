@@ -21,9 +21,39 @@ const PRICE = { in: 2e-6, textOut: 12e-6, imageOut: 120e-6 } // USD / token
 const LOCATE_PROMPT =
   'Image 1 is a fashion photo. Image 2 is a close-up photo of one real logo/label of the garment ' +
   '(an embroidered logo, a print or a sewn label). Find in image 1 the place where this same logo/label appears ' +
-  '(it may be badly rendered, garbled or tiny). Return JSON only: ' +
-  '{"box_2d":[ymin,xmin,ymax,xmax], "description":"..."} with coordinates normalized 0-1000, ' +
-  'box tight around the logo/label only. If it is not visible at all, return {"box_2d":null}.'
+  '(it may be badly rendered, garbled or tiny). Return JSON only, as an array with one object per occurrence: ' +
+  '[{"box_2d":[ymin,xmin,ymax,xmax], "description":"..."}] with coordinates normalized 0-1000, ' +
+  'box tight around the logo/label only. If it is not visible at all, return [].'
+
+/**
+ * Lit les boîtes renvoyées par Gemini, quel que soit le format : un objet, un tableau, plusieurs objets à la suite
+ * (cas d'un logo présent plusieurs fois), avec ou sans bloc ```json.
+ */
+function parseBoxes(txt: string): { box: number[]; description: string }[] {
+  const clean = txt.replace(/```(?:json)?/gi, '').trim()
+  let objs: any[] = []
+  try { const j = JSON.parse(clean); objs = Array.isArray(j) ? j : [j] } catch {
+    // objets JSON successifs : on découpe aux accolades équilibrées
+    let depth = 0, start = -1, inStr = false
+    for (let i = 0; i < clean.length; i++) {
+      const c = clean[i]
+      if (inStr) { if (c === '\\') i++; else if (c === '"') inStr = false; continue }
+      if (c === '"') inStr = true
+      else if (c === '{') { if (depth++ === 0) start = i }
+      else if (c === '}' && depth > 0 && --depth === 0) { try { objs.push(JSON.parse(clean.slice(start, i + 1))) } catch { /* ignoré */ } }
+    }
+  }
+  const out: { box: number[]; description: string }[] = []
+  for (const o of objs) {
+    const b = o?.box_2d
+    const list = Array.isArray(b?.[0]) ? b : [b] // box_2d peut contenir plusieurs boîtes
+    for (const x of list) if (Array.isArray(x) && x.length === 4 && x.every((v: unknown) => Number.isFinite(Number(v)))) {
+      const [y0, x0, y1, x1] = x.map((v: number) => Math.min(1000, Math.max(0, Number(v))) / 1000)
+      if (x1 > x0 && y1 > y0) out.push({ box: [x0, y0, x1, y1], description: String(o.description ?? '') })
+    }
+  }
+  return out
+}
 
 const EDIT_PROMPT =
   'Image 1 is a close-up crop of a garment worn by a model. In its center there is a logo or label that is ' +
@@ -79,11 +109,9 @@ export async function POST(request: Request) {
         generationConfig: { responseMimeType: 'application/json' },
       })
       const txt = (data?.candidates?.[0]?.content?.parts ?? []).map((p: any) => p.text ?? '').join('')
-      const json = JSON.parse(txt.match(/\{[\s\S]*\}/)?.[0] ?? 'null')
-      const b = json?.box_2d
-      if (!Array.isArray(b) || b.length !== 4) return NextResponse.json({ error: 'Logo introuvable sur le visuel.', cost: costOf(data?.usageMetadata, false) }, { status: 422 })
-      const [y0, x0, y1, x1] = b.map((v: number) => Math.min(1000, Math.max(0, Number(v))) / 1000)
-      return NextResponse.json({ box: [x0, y0, x1, y1], description: String(json.description ?? ''), cost: costOf(data?.usageMetadata, false) })
+      const found = parseBoxes(txt)
+      if (!found.length) return NextResponse.json({ error: 'Logo introuvable sur le visuel.', cost: costOf(data?.usageMetadata, false) }, { status: 422 })
+      return NextResponse.json({ box: found[0].box, boxes: found.map(f => f.box), description: found[0].description, cost: costOf(data?.usageMetadata, false) })
     }
 
     if (body.action === 'edit') {
