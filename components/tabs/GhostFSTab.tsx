@@ -14,6 +14,7 @@
 import { useMemo, useRef, useState } from 'react'
 import JSZip from 'jszip'
 import Dropzone from '@/components/ui/Dropzone'
+import GhostBatch from '@/components/tabs/GhostBatch'
 import { compressImage } from '@/lib/compressImage'
 
 type TaskStatus = 'pending' | 'running' | 'done' | 'error' | 'saved'
@@ -75,6 +76,7 @@ export default function GhostFSTab() {
   const [tasks, setTasks]         = useState<Task[]>([])
   const tasksRef                  = useRef<Task[]>([])
 
+  const [mode, setMode]               = useState<'unitaire' | 'batch'>('unitaire')
   const [ratio, setRatio]             = useState('3:4')
   const [quality, setQuality]         = useState('2K')
   const [concurrency, setConcurrency] = useState(2)
@@ -363,9 +365,23 @@ export default function GhostFSTab() {
           Uploade un packshot pro en <strong>référence</strong> (composition, lumière, fond) + N photos iPhone de vêtements.
           Chaque photo iPhone sera transformée en packshot pro dans le même style que ta référence, en gardant fidèlement le vêtement.
         </p>
+        <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>
+          {(['unitaire', 'batch'] as const).map(m => (
+            <button key={m} onClick={() => { setMode(m); setRatio(m === 'batch' ? 'auto' : ratio === 'auto' ? '3:4' : ratio) }} disabled={running}
+                    style={{ padding: '6px 14px', borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: 'pointer',
+                             border: '1px solid #0D4A5C', background: mode === m ? '#0D4A5C' : '#fff', color: mode === m ? '#fff' : '#0D4A5C' }}>
+              {m === 'unitaire' ? 'Unitaire' : 'BATCH (dossiers + GAB)'}
+            </button>
+          ))}
+        </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: 12 }}>
+      {mode === 'batch' && (
+        <GhostBatch ratio={ratio} quality={quality} concurrency={concurrency}
+                    prompt={customPrompt && customPrompt.trim() !== STYLE_TRANSFER_PROMPT.trim() ? customPrompt : undefined} />
+      )}
+
+      {mode === 'unitaire' && <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: 12 }}>
         <div style={card}>
           <div style={label}>1 — Packshot de référence</div>
           <Dropzone files={reference} onChange={setReference} multiple={false} accept="image/*"
@@ -376,7 +392,7 @@ export default function GhostFSTab() {
           <Dropzone files={sources} onChange={handleSourcesChange} multiple accept="image/*"
                     label="Photos iPhone" hint="1 ou plusieurs photos des vêtements à passer en packshot" />
         </div>
-      </div>
+      </div>}
 
       <div style={card}>
         <div style={label}>3 — Paramètres</div>
@@ -384,6 +400,7 @@ export default function GhostFSTab() {
           <div>
             <div style={{ fontSize: 11, color: '#6B7280', marginBottom: 4 }}>Ratio</div>
             <select value={ratio} onChange={e => setRatio(e.target.value)} style={inp}>
+              {mode === 'batch' && <option value="auto">auto (comme le gabarit)</option>}
               <option value="3:4">3:4</option>
               <option value="4:5">4:5 (Insta feed)</option>
               <option value="2:3">2:3</option>
@@ -409,7 +426,7 @@ export default function GhostFSTab() {
               <option value={4}>4</option>
             </select>
           </div>
-          <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
+          {mode === 'unitaire' && <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'flex-end' }}>
             <button onClick={pickOutputDir} style={btn('#0D4A5C')}>
               📁 {outputDirName ? outputDirName : 'Dossier sortie'}
             </button>
@@ -418,7 +435,7 @@ export default function GhostFSTab() {
                 ✕ Retirer · {savedCount} sauvé(s)
               </button>
             )}
-          </div>
+          </div>}
         </div>
         <div style={{ marginTop: 12 }}>
           <div style={{ fontSize: 11, color: '#6B7280', marginBottom: 4 }}>
@@ -432,7 +449,7 @@ export default function GhostFSTab() {
         </div>
       </div>
 
-      {tasks.length > 0 && (
+      {mode === 'unitaire' && tasks.length > 0 && (
         <div style={card}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, gap: 8 }}>
             <div style={label}>

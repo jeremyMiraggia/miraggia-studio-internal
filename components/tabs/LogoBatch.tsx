@@ -9,10 +9,10 @@
  * (Chrome / Edge), sinon proposé en ZIP. Un logo absent d'un visuel est simplement sauté pour ce visuel.
  */
 import { useRef, useState } from 'react'
-import { upload } from '@vercel/blob/client'
+import { foldersFromDrop, pickFolders, type Folder } from '@/lib/readFolders'
+import { canvasOf, fixLogo, loadBitmap, logoUrl, toBlob } from '@/lib/logoGemini'
 import JSZip from 'jszip'
 
-const IMG_RE = /\.(jpe?g|png|webp)$/i
 const OUT_SUFFIX = '_logos_corriges'
 const stem = (name: string) => name.replace(/\.[^.]+$/, '')
 /** Fichier déjà corrigé par le batch (…_logos_corriges.jpg) : c'est un visuel, qu'on peut recorriger. */
@@ -58,63 +58,6 @@ function classify(files: File[], sizes: { w: number; h: number }[]): boolean[] {
 
 /* ---------------- lecture des dossiers ---------------- */
 
-async function readHandle(dir: FileSystemDirectoryHandle, path: string, acc: { name: string; dir?: FileSystemDirectoryHandle; files: File[] }[]) {
-  const files: File[] = []
-  for await (const h of (dir as any).values() as AsyncIterable<FileSystemHandle>) {
-    if (h.kind === 'file' && IMG_RE.test(h.name)) files.push(await (h as FileSystemFileHandle).getFile())
-    else if (h.kind === 'directory') await readHandle(h as FileSystemDirectoryHandle, path ? `${path}/${h.name}` : h.name, acc)
-  }
-  if (files.length) acc.push({ name: path || dir.name, dir, files })
-}
-
-const entryFile = (e: any) => new Promise<File>((res, rej) => e.file(res, rej))
-const entryList = (e: any) => new Promise<any[]>((res, rej) => {
-  const r = e.createReader(), all: any[] = []
-  const next = () => r.readEntries((b: any[]) => (b.length ? (all.push(...b), next()) : res(all)), rej)
-  next()
-})
-async function readEntry(dir: any, path: string, acc: { name: string; files: File[] }[]) {
-  const files: File[] = []
-  for (const e of await entryList(dir)) {
-    if (e.isFile && IMG_RE.test(e.name)) files.push(await entryFile(e))
-    else if (e.isDirectory) await readEntry(e, path ? `${path}/${e.name}` : e.name, acc)
-  }
-  if (files.length) acc.push({ name: path || dir.name, files })
-}
-
-/* ---------------- images ---------------- */
-
-const loadBitmap = (b: Blob) => createImageBitmap(b)
-const toBlob = (c: HTMLCanvasElement, type = 'image/jpeg', q = 0.92) =>
-  new Promise<Blob>((res, rej) => c.toBlob(b => (b ? res(b) : rej(new Error('Export canvas impossible'))), type, q))
-function canvasOf(w: number, h: number) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c }
-function scaled(src: CanvasImageSource & { width: number; height: number }, maxSide: number) {
-  const s = Math.min(1, maxSide / Math.max(src.width, src.height))
-  const c = canvasOf(Math.round(src.width * s), Math.round(src.height * s))
-  c.getContext('2d')!.drawImage(src, 0, 0, c.width, c.height)
-  return c
-}
-function thumb(src: HTMLCanvasElement, x: number, y: number, w: number, h: number) {
-  const s = Math.min(260 / w, 180 / h, 4)
-  const c = canvasOf(Math.round(w * s), Math.round(h * s))
-  c.getContext('2d')!.drawImage(src, x, y, w, h, 0, 0, c.width, c.height)
-  return c.toDataURL('image/jpeg', 0.85)
-}
-
-const dataUrl = (b: Blob) => new Promise<string>((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result as string); r.onerror = rej; r.readAsDataURL(b) })
-/** Image ≤ 1,4 Mo : envoyée dans la requête (data URL, limite Vercel 4,5 Mo par requête) ; au-delà : Vercel Blob. */
-const up = async (b: Blob, name: string) => b.size <= 1.4e6 ? dataUrl(b) :
-  (await upload(`logo-batch-inputs/${Date.now()}-${name}`, b, { access: 'public', handleUploadUrl: '/api/blob-upload', contentType: b.type || 'image/jpeg' })).url
-
-async function api(payload: Record<string, unknown>) {
-  const r = await fetch('/api/studio/logo-batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
-  const text = await r.text()
-  let j: any
-  try { j = JSON.parse(text) } catch { throw new Error(`HTTP ${r.status} : ${text.replace(/<[^>]+>/g, ' ').trim().slice(0, 160)}`) }
-  if (!r.ok) throw Object.assign(new Error(j.error || `HTTP ${r.status}`), { cost: j.cost ?? 0 })
-  return j
-}
-
 /* ---------------- composant ---------------- */
 
 export default function LogoBatch() {
@@ -129,7 +72,7 @@ export default function LogoBatch() {
     setJobs(jobsRef.current)
   }
 
-  const setFolders = async (list: { name: string; dir?: FileSystemDirectoryHandle; files: File[] }[], hs: FileSystemDirectoryHandle[]) => {
+  const setFolders = async (list: Folder[], hs: FileSystemDirectoryHandle[]) => {
     for (const j of jobsRef.current) j.thumbs.forEach(u => URL.revokeObjectURL(u))
     const sorted = list.filter(f => f.files.length >= 2).sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true }))
     const js: Job[] = []
@@ -153,18 +96,9 @@ export default function LogoBatch() {
   const onDrop = async (e: React.DragEvent) => {
     e.preventDefault(); setOver(false)
     if (busy) return
-    const items = Array.from(e.dataTransfer.items).filter(i => i.kind === 'file')
-    // À appeler de façon synchrone dans le gestionnaire de drop (sinon les items sont vidés).
-    const handles = items.map(i => ((i as any).getAsFileSystemHandle ? (i as any).getAsFileSystemHandle() as Promise<FileSystemHandle | null> : null))
-    const entries = items.map(i => i.webkitGetAsEntry?.())
+    const p = foldersFromDrop(e)
     try {
-      const acc: { name: string; dir?: FileSystemDirectoryHandle; files: File[] }[] = []
-      const hs: FileSystemDirectoryHandle[] = []
-      for (let k = 0; k < items.length; k++) {
-        const h = await handles[k]?.catch(() => null)
-        if (h?.kind === 'directory') { hs.push(h as FileSystemDirectoryHandle); await readHandle(h as FileSystemDirectoryHandle, '', acc) }
-        else if (entries[k]?.isDirectory) await readEntry(entries[k], '', acc)
-      }
+      const { folders: acc, roots: hs } = await p
       if (!acc.length) { setError('Dépose un dossier (pas des fichiers isolés).'); return }
       await setFolders(acc, hs)
     } catch (err: any) { setError(`Lecture du dossier : ${err?.message ?? err}`) }
@@ -172,10 +106,8 @@ export default function LogoBatch() {
 
   const pick = async () => {
     try {
-      const dir: FileSystemDirectoryHandle = await (window as any).showDirectoryPicker({ mode: 'readwrite' })
-      const acc: { name: string; dir?: FileSystemDirectoryHandle; files: File[] }[] = []
-      await readHandle(dir, '', acc)
-      await setFolders(acc, [dir])
+      const { folders, roots } = await pickFolders()
+      await setFolders(folders, roots)
     } catch (err: any) { if (err?.name !== 'AbortError') setError(`Lecture du dossier : ${err?.message ?? err}`) }
   }
 
@@ -196,7 +128,7 @@ export default function LogoBatch() {
       const refUrls = new Map<File, Promise<string>>()
       const refUrl = (f: File) => {
         let p = refUrls.get(f)
-        if (!p) { p = loadBitmap(f).then(bm => toBlob(scaled(bm, 1536), 'image/jpeg', 0.92)).then(b => up(b, 'logo.jpg')); refUrls.set(f, p) }
+        if (!p) { p = logoUrl(f); refUrls.set(f, p) }
         return p
       }
       let failures = 0
@@ -204,9 +136,8 @@ export default function LogoBatch() {
       for (const [vi, visualFile] of visuals.entries()) {
         const vtag = visuals.length > 1 ? `visuel ${vi + 1}/${visuals.length} · ` : ''
         const vb = await loadBitmap(visualFile)
-        const W = vb.width, H = vb.height
-        const main = canvasOf(W, H), mctx = main.getContext('2d')!
-        mctx.drawImage(vb, 0, 0); vb.close()
+        const main = canvasOf(vb.width, vb.height)
+        main.getContext('2d')!.drawImage(vb, 0, 0); vb.close()
         let fixed = 0
 
         for (const [k, ref] of refs.entries()) {
@@ -214,50 +145,14 @@ export default function LogoBatch() {
           const pushLog = () => patch(job.id, j => ({ logos: [...j.logos.filter(l => !(l.visual === log.visual && l.ref === log.ref)), { ...log }] }))
           const tag = `${vtag}logo ${k + 1}/${refs.length} (${ref.name})`
           try {
-            patch(job.id, { step: `${tag} : envoi…` })
-            const [visualUrl, rUrl] = await Promise.all([
-              toBlob(scaled(main, 2048), 'image/jpeg', 0.9).then(b => up(b, 'visuel.jpg')),
-              refUrl(ref),
-            ])
-            patch(job.id, { step: `${tag} : localisation…` })
-            let loc: any
-            try { loc = await api({ action: 'locate', visualUrl, refUrl: rUrl }) } catch (e: any) {
-              if (e?.cost) patch(job.id, j => ({ cost: j.cost + e.cost }))
-              if (/introuvable/i.test(e?.message ?? '')) { log.skipped = true; pushLog(); continue }
-              throw Object.assign(e, { cost: 0 })
-            }
-            patch(job.id, j => ({ cost: j.cost + (loc.cost ?? 0) }))
-            log.description = loc.description
-            const [nx0, ny0, nx1, ny1] = loc.box as number[]
-            const x0 = nx0 * W, y0 = ny0 * H, x1 = nx1 * W, y1 = ny1 * H, bw = x1 - x0, bh = y1 - y0
-            if (bw < 2 || bh < 2) throw new Error('zone du logo vide')
-            const side = Math.round(Math.min(Math.max(4 * Math.max(bw, bh), 400), W, H))
-            const L = Math.round(Math.min(Math.max((x0 + x1) / 2 - side / 2, 0), W - side))
-            const T = Math.round(Math.min(Math.max((y0 + y1) / 2 - side / 2, 0), H - side))
-            const pad = 0.25 * Math.max(bw, bh) + 6
-            const zx = Math.max(0, Math.round(x0 - 2 * pad)), zy = Math.max(0, Math.round(y0 - 2 * pad))
-            const zw = Math.min(W - zx, Math.round(bw + 4 * pad)), zh = Math.min(H - zy, Math.round(bh + 4 * pad))
-            log.before = thumb(main, zx, zy, zw, zh); pushLog()
-
-            patch(job.id, { step: `${tag} : correction Gemini (30 s à 1 min)…` })
-            const crop = canvasOf(1024, 1024)
-            crop.getContext('2d')!.drawImage(main, L, T, side, side, 0, 0, 1024, 1024)
-            const cropUrl = await up(await toBlob(crop, 'image/jpeg', 0.95), 'crop.jpg')
-            const ed = await api({ action: 'edit', cropUrl, refUrl: rUrl })
-            patch(job.id, j => ({ cost: j.cost + (ed.cost ?? 0) }))
-            const edited = await loadBitmap(await fetch(ed.image).then(r => r.blob()))
-
-            // recollage : seule la boîte du logo (élargie) est reprise, bords adoucis
-            const tmp = canvasOf(side, side), tctx = tmp.getContext('2d')!
-            tctx.drawImage(edited, 0, 0, side, side)
-            const mask = canvasOf(side, side), mk = mask.getContext('2d')!
-            mk.filter = `blur(${Math.max(3, pad / 4)}px)`
-            mk.fillStyle = '#fff'
-            mk.fillRect(x0 - L - pad, y0 - T - pad, bw + 2 * pad, bh + 2 * pad)
-            tctx.globalCompositeOperation = 'destination-in'
-            tctx.drawImage(mask, 0, 0)
-            mctx.drawImage(tmp, L, T)
-            log.after = thumb(main, zx, zy, zw, zh); pushLog()
+            const rUrl = await refUrl(ref)
+            const r = await fixLogo(main, rUrl, {
+              onStep: st => patch(job.id, { step: `${tag} : ${st}` }),
+              onBefore: x => { Object.assign(log, x); pushLog() },
+              addCost: c => patch(job.id, j => ({ cost: j.cost + c })),
+            })
+            Object.assign(log, r); pushLog()
+            if (r.skipped) continue
             fixed++
           } catch (e: any) {
             if (e?.cost) patch(job.id, j => ({ cost: j.cost + e.cost }))
