@@ -11,9 +11,9 @@
  */
 
 export type GrainParams = {
-  /** 0–100 */
+  /** 0–100 (décimales acceptées, ex. 2.5 pour un grain à peine visible) */
   intensity: number
-  /** Taille du grain en pixels (1 = grain fin au pixel) */
+  /** Taille du grain en pixels : 0.5 = le plus fin possible (bruit pur au pixel), 1 = fin, 4 = gros */
   size: number
   /** true = grain couleur (un bruit par canal), false = grain monochrome */
   color: boolean
@@ -25,6 +25,8 @@ export const DEFAULT_GRAIN: GrainParams = { intensity: 25, size: 1.5, color: fal
 const MAX_SIGMA = 40
 /** Au-delà de 1 px, garde la force de l'ancienne interpolation, pour que les préréglages ne changent pas d'aspect. */
 const COARSE_GAIN = 0.72
+/** Gain selon la taille : 1 jusqu'à 1 px, puis descend progressivement jusqu'à COARSE_GAIN à 1,5 px (plus de saut). */
+const sizeGain = (size: number) => size <= 1 ? 1 : Math.max(COARSE_GAIN, 1 - (1 - COARSE_GAIN) * (size - 1) / 0.5)
 
 function mulberry32(seed: number) {
   let a = seed >>> 0
@@ -45,7 +47,8 @@ export function hashSeed(s: string): number {
 
 /** Noyau symétrique dont la somme des poids au carré vaut 1, ce qui conserve la variance. */
 export function grainKernel(size: number): Float32Array {
-  const sigma = 0.4 * Math.max(1, size)
+  // sous 1 px le noyau tend vers un Dirac : bruit pur au pixel, le grain le plus fin possible
+  const sigma = 0.4 * Math.max(0.5, size)
   const radius = Math.max(1, Math.ceil(2.5 * sigma))
   const k = new Float32Array(2 * radius + 1)
   let energy = 0
@@ -62,7 +65,7 @@ export function grainKernel(size: number): Float32Array {
 /** Applique le grain en place sur les pixels RGBA. */
 export function applyGrain(img: ImageData, p: GrainParams, seed: number): void {
   const { width: w, height: h, data } = img
-  const sigma = (Math.max(0, Math.min(100, p.intensity)) / 100) * MAX_SIGMA * (p.size > 1 ? COARSE_GAIN : 1)
+  const sigma = (Math.max(0, Math.min(100, p.intensity)) / 100) * MAX_SIGMA * sizeGain(p.size)
   if (sigma === 0) return
 
   const ch = p.color ? 3 : 1

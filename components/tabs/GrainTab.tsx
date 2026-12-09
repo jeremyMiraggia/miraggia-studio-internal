@@ -14,10 +14,16 @@ type Item = { file: File; path: string; thumbUrl: string; status: Status; outBlo
 
 const IMAGE_RE = /\.(jpe?g|png|webp|avif|bmp)$/i
 const PRESETS: { label: string; p: Partial<GrainParams> }[] = [
+  { label: 'Très léger', p: { intensity: 5, size: 0.7 } },
   { label: 'Léger',  p: { intensity: 12, size: 1 } },
   { label: 'Moyen',  p: { intensity: 25, size: 1.5 } },
   { label: 'Fort',   p: { intensity: 45, size: 2 } },
 ]
+
+/** Curseur d'intensité progressif : la moitié gauche du curseur couvre 0 à 25, pour doser finement les grains faibles. */
+const toSlider = (i: number) => Math.sqrt(Math.max(0, i) * 100)
+const fromSlider = (s: number) => { const i = (s * s) / 100; return i < 10 ? Math.round(i * 10) / 10 : Math.round(i) }
+const fmt = (i: number) => (i < 10 ? i.toFixed(1) : String(Math.round(i)))
 
 const isImage = (f: File) => !f.name.startsWith('.') && (IMAGE_RE.test(f.name) || (f.type.startsWith('image/') && f.type !== 'image/gif'))
 
@@ -281,15 +287,23 @@ export default function GrainTab() {
             </div>
 
             <div style={{ fontSize: 12, color: '#374151', display: 'flex', justifyContent: 'space-between' }}>
-              <span>Intensité</span><b>{params.intensity}</b>
+              <span>Intensité</span>
+              <span>
+                <input type="number" min={0} max={100} step={0.5} value={params.intensity}
+                       onChange={e => updateParams({ intensity: Math.max(0, Math.min(100, +e.target.value || 0)) })}
+                       style={{ width: 56, fontSize: 12, fontWeight: 700, textAlign: 'right', border: '1px solid #D1D5DB', borderRadius: 4, padding: '0 4px' }} />
+              </span>
             </div>
-            <input type="range" min={0} max={100} step={1} value={params.intensity}
-                   onChange={e => updateParams({ intensity: +e.target.value })} style={{ width: '100%' }} />
+            <input type="range" min={0} max={100} step={0.5} value={toSlider(params.intensity)}
+                   onChange={e => updateParams({ intensity: fromSlider(+e.target.value) })} style={{ width: '100%' }} />
+            <div style={{ fontSize: 10, color: '#9CA3AF', display: 'flex', justifyContent: 'space-between' }}>
+              <span>0</span><span>{fmt(6.25)}</span><span>25</span><span>56</span><span>100</span>
+            </div>
 
             <div style={{ fontSize: 12, color: '#374151', display: 'flex', justifyContent: 'space-between', marginTop: 8 }}>
-              <span>Taille du grain</span><b>{params.size.toFixed(1)} px</b>
+              <span>Taille du grain</span><b>{params.size.toFixed(1)} px{params.size < 1 ? ' (le plus fin)' : ''}</b>
             </div>
-            <input type="range" min={1} max={4} step={0.5} value={params.size}
+            <input type="range" min={0.5} max={4} step={0.1} value={params.size}
                    onChange={e => updateParams({ size: +e.target.value })} style={{ width: '100%' }} />
 
             <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>
