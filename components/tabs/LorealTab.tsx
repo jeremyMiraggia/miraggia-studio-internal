@@ -14,7 +14,8 @@
  * Format de sortie = format d'entrée, au pixel près : l'image est complétée (bords flous) jusqu'au
  * ratio Gemini le plus proche, puis la sortie est recadrée sur la zone d'origine et remise aux dimensions d'origine.
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { getCurrentProvider, subscribeCurrentProvider } from '@/lib/imageProviderClient'
 import { upload } from '@vercel/blob/client'
 import { readXlsx, readXlsxImages, isYellow } from '@/lib/xlsxRead'
 
@@ -129,6 +130,8 @@ export default function LorealTab() {
   const [dirOut, setDirOut] = useState('')
   const [quality, setQuality] = useState('4K')
   const [model, setModel] = useState<Model>('pro')
+  // ChatGPT choisi dans le bandeau du haut : le choix du modèle Gemini ne s'applique pas → grisé
+  const isOpenAI = useSyncExternalStore(subscribeCurrentProvider, () => getCurrentProvider() === 'openai', () => false)
   const packRef = useRef(new Map<string, File[]>())   // nom de sous-dossier (minuscules) → packshots
   const [packInfo, setPackInfo] = useState('')
   const [concurrency, setConcurrency] = useState(2)
@@ -355,7 +358,7 @@ export default function LorealTab() {
       const refUrls = [m.url, ...(await Promise.all(refs.map(r => uploadRef(r.src))))]
       const resp = await fetch('/api/studio/free', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: buildLorealPrompt(it.remark, refs.map(r => r.label)), refUrls, ratio: m.ratio, quality, model }),
+        body: JSON.stringify({ prompt: buildLorealPrompt(it.remark, refs.map(r => r.label)), refUrls, ratio: m.ratio, quality, model: isOpenAI ? undefined : model }),
       })
       const text = await resp.text()
       let json: any
@@ -429,8 +432,10 @@ export default function LorealTab() {
       {items.length > 0 && (
         <div style={{ ...box, display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap', position: 'sticky', top: 0, zIndex: 2 }}>
           <div>
-            <div style={{ fontSize: 11, color: '#6B7280', marginBottom: 4 }}>Modèle</div>
-            <select value={model} onChange={e => setModel(e.target.value as Model)} style={inp} disabled={running}>
+            <div style={{ fontSize: 11, color: '#6B7280', marginBottom: 4 }}>Modèle{isOpenAI ? ' (ChatGPT choisi en haut)' : ''}</div>
+            <select value={isOpenAI ? 'openai' : model} onChange={e => setModel(e.target.value as Model)} style={{ ...inp, ...(isOpenAI ? { background: '#F3F4F6', color: '#9CA3AF' } : {}) }}
+                    disabled={running || isOpenAI} title={isOpenAI ? 'Le bandeau du haut est sur ChatGPT : la retouche passe par GPT Image, le choix Gemini ne s\'applique pas.' : undefined}>
+              {isOpenAI && <option value="openai">ChatGPT (GPT Image)</option>}
               {(Object.keys(MODELS) as Model[]).map(k => <option key={k} value={k}>{MODELS[k]}</option>)}
             </select>
           </div>
@@ -460,7 +465,7 @@ export default function LorealTab() {
           <button onClick={() => setAll(false)} style={{ ...inp, cursor: 'pointer', background: '#fff' }} disabled={running}>Tout décocher</button>
           <div style={{ flex: 1 }} />
           <div style={{ fontSize: 12, color: '#374151', textAlign: 'right' }}>
-            {stats.done}/{stats.on} faites · reste {stats.todo} ≈ {(stats.todo * PRICE[quality]).toFixed(2)} ${model === 'nb3' ? ' (tarif Pro, NB3 à confirmer)' : ''}
+            {stats.done}/{stats.on} faites · reste {stats.todo} ≈ {(stats.todo * PRICE[quality]).toFixed(2)} ${model === 'nb3' && !isOpenAI ? ' (tarif Pro, NB3 à confirmer)' : ''}
             {stats.wait > 0 && <><br /><span style={{ color: '#92400E' }}>{stats.wait} en attente d&apos;un gabarit validé</span></>}
             {!dirOut && <><br /><span style={{ color: '#92400E' }}>pas de dossier de sortie : téléchargement manuel</span></>}
           </div>

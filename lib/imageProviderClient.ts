@@ -24,7 +24,14 @@ export const OPENAI_QUALITIES: { id: OpenAIQuality; label: string; hint: string 
 let current: { tab: string; provider: ImageProvider; quality: OpenAIQuality } = { tab: '', provider: 'gemini', quality: 'auto' }
 export const getCurrentProvider = () => current.provider
 export const getCurrentQuality = () => current.quality
-export const setCurrent = (tab: string, provider: ImageProvider, quality: OpenAIQuality) => { current = { tab, provider, quality } }
+const currentListeners = new Set<() => void>()
+export const setCurrent = (tab: string, provider: ImageProvider, quality: OpenAIQuality) => {
+  const changed = current.provider !== provider
+  current = { tab, provider, quality }
+  if (changed) currentListeners.forEach(l => l())
+}
+/** Pour useSyncExternalStore : un onglet peut réagir au moteur choisi dans le bandeau (ex. griser un choix de modèle Gemini). */
+export function subscribeCurrentProvider(l: () => void) { currentListeners.add(l); return () => { currentListeners.delete(l) } }
 
 /* ----------- Préférences par onglet ----------- */
 const read = (k: string) => { try { return localStorage.getItem(k) } catch { return null } }
