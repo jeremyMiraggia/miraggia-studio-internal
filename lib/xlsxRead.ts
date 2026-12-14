@@ -81,3 +81,48 @@ export function isYellow(fill?: string) {
   const r = parseInt(fill.slice(0, 2), 16), g = parseInt(fill.slice(2, 4), 16), b = parseInt(fill.slice(4, 6), 16)
   return r > 200 && g > 180 && b < 140
 }
+
+export type XlsxImage = { sheet: string; row: number; col: number; name: string; blob: Blob } // row / col : base 0
+
+/** Images posées sur les feuilles (dessins ancrés à une cellule), avec la cellule d'ancrage (coin haut gauche). */
+export async function readXlsxImages(file: File | Blob): Promise<XlsxImage[]> {
+  const zip = await JSZip.loadAsync(file)
+  const read = async (p: string) => (await zip.file(p)?.async('string')) ?? ''
+  const resolve = (base: string, target: string) => {
+    if (target.startsWith('/')) return target.slice(1)
+    const parts = base.split('/').slice(0, -1)
+    for (const seg of target.split('/')) { if (seg === '..') parts.pop(); else if (seg !== '.') parts.push(seg) }
+    return parts.join('/')
+  }
+  const relsOf = async (path: string) => {
+    const relPath = path.replace(/([^/]+)$/, '_rels/$1.rels')
+    return els(parse(await read(relPath)), 'Relationship').map(r => ({ id: r.getAttribute('Id') ?? '', target: resolve(path, r.getAttribute('Target') ?? ''), type: r.getAttribute('Type') ?? '' }))
+  }
+  const wb = parse(await read('xl/workbook.xml'))
+  const wbRels = await relsOf('xl/workbook.xml')
+  const out: XlsxImage[] = []
+  for (const [i, sheetEl] of els(wb, 'sheet').entries()) {
+    const rid = sheetEl.getAttributeNS(NS_R, 'id') ?? sheetEl.getAttribute('r:id')
+    const sheetPath = wbRels.find(r => r.id === rid)?.target ?? `xl/worksheets/sheet${i + 1}.xml`
+    const name = sheetEl.getAttribute('name') ?? `Feuille ${i + 1}`
+    for (const dr of (await relsOf(sheetPath)).filter(r => /\/drawing$/.test(r.type))) {
+      const doc = parse(await read(dr.target))
+      const media = await relsOf(dr.target)
+      const anchors = [...els(doc, 'xdr:twoCellAnchor'), ...els(doc, 'xdr:oneCellAnchor'), ...els(doc, 'twoCellAnchor'), ...els(doc, 'oneCellAnchor')]
+      for (const a of anchors) {
+        const from = els(a, 'xdr:from')[0] ?? els(a, 'from')[0]
+        const blip = els(a, 'a:blip')[0] ?? els(a, 'blip')[0]
+        if (!from || !blip) continue
+        const embed = blip.getAttributeNS(NS_R, 'embed') ?? blip.getAttribute('r:embed')
+        const target = media.find(m => m.id === embed)?.target
+        const f = target ? zip.file(target) : null
+        if (!f) continue
+        const num = (tag: string) => Number((els(from, `xdr:${tag}`)[0] ?? els(from, tag)[0])?.textContent ?? 0)
+        const ext = target!.split('.').pop()!.toLowerCase()
+        const blob = new Blob([await f.async('arraybuffer')], { type: ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg' })
+        out.push({ sheet: name, row: num('row'), col: num('col'), name: target!.split('/').pop()!, blob })
+      }
+    }
+  }
+  return out
+}

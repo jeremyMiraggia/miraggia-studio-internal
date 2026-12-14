@@ -35,6 +35,8 @@ export const runtime = 'nodejs'
  */
 /** Modèle image (surchargeable par env GEMINI_IMAGE_MODEL). */
 const IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-3-pro-image-preview'
+/** Nano Banana 3 (choix possible en mode JSON avec `model: 'nb3'`), surchargeable par env GEMINI_NB3_MODEL. */
+const NB3_MODEL = process.env.GEMINI_NB3_MODEL || 'gemini-nano-banana-3'
 
 async function handlePOST(request: Request) {
   const provider = imageProviderOf(request)
@@ -47,6 +49,7 @@ async function handlePOST(request: Request) {
       const prompt: string = String(body.prompt ?? '').trim()
       const ratio: string  = body.ratio ?? '9:16'
       const quality: string = body.quality ?? '2K'
+      const model = body.model === 'nb3' ? NB3_MODEL : IMAGE_MODEL
       const refUrls: string[] = Array.isArray(body.refUrls) ? body.refUrls.filter((u: any) => typeof u === 'string' && /^https?:\/\//.test(u)) : []
       if (!prompt) return NextResponse.json({ error: 'Prompt requis.' }, { status: 400 })
       const apiKey = process.env.GEMINI_API_KEY
@@ -67,9 +70,9 @@ async function handlePOST(request: Request) {
           { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_ONLY_HIGH' },
         ],
       })
-      const att = await callGemini(apiKey, bodyStr, provider)
-      if (!att.ok) return NextResponse.json({ error: att.error, raw: trimRaw(att.raw) }, { status: att.status })
-      if (att.imageUrl) return NextResponse.json({ imageUrl: att.imageUrl, attempt: 1, raw: true, model: IMAGE_MODEL, blobError: att.blobError })
+      const att = await callGemini(apiKey, bodyStr, provider, model)
+      if (!att.ok) return NextResponse.json({ error: `${model} : ${att.error}`, raw: trimRaw(att.raw) }, { status: att.status })
+      if (att.imageUrl) return NextResponse.json({ imageUrl: att.imageUrl, attempt: 1, raw: true, model, blobError: att.blobError })
       return NextResponse.json({ error: `Aucune image générée. ${buildDetailMessage(att)}`, raw: trimRaw(att.raw) }, { status: 502 })
     }
 
@@ -272,9 +275,9 @@ async function urlToInlinePart(url: string) {
   return { inlineData: { mimeType: mime, data: buf.toString('base64') } }
 }
 
-async function callGemini(apiKey: string, body: string, provider: ImageProvider = 'gemini'): Promise<GeminiAttempt> {
+async function callGemini(apiKey: string, body: string, provider: ImageProvider = 'gemini', model: string = IMAGE_MODEL): Promise<GeminiAttempt> {
   const res = await imageFetch(provider,
-    `https://generativelanguage.googleapis.com/v1beta/models/${IMAGE_MODEL}:generateContent?key=${apiKey}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body },
   )
   let data: any = null

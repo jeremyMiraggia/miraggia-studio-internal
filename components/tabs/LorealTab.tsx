@@ -6,12 +6,17 @@
  * Chaque ligne avec une remarque → la photo dont le nom finit par « Num photo » (ex. _020 → Rambouillet_020.jpg)
  * est envoyée à Gemini avec la remarque. Lignes surlignées en jaune = déjà faites (décochées).
  *
+ * Variante Ki ET LA : « Num photo » = nom complet du fichier (ex. Look_05_…_01.jpg), dossiers lus en profondeur ;
+ * lignes « VALIDÉ PAR LE CLIENT – NE PAS RETOUCHER » décochées ; images collées dans l'Excel (colonne Référence) jointes
+ * à la ligne ; dossier de packshots optionnel (sous-dossier dont le nom commence la photo → packshots joints) ;
+ * « attendre la validation du gabarit … (fichier) » : la ligne attend que ce visuel soit validé, puis le reçoit en référence.
+ *
  * Format de sortie = format d'entrée, au pixel près : l'image est complétée (bords flous) jusqu'au
  * ratio Gemini le plus proche, puis la sortie est recadrée sur la zone d'origine et remise aux dimensions d'origine.
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { upload } from '@vercel/blob/client'
-import { readXlsx, isYellow } from '@/lib/xlsxRead'
+import { readXlsx, readXlsxImages, isYellow } from '@/lib/xlsxRead'
 
 type Status = 'pending' | 'running' | 'done' | 'error'
 type Box = { x: number; y: number; w: number; h: number } // zone de la photo dans l'image envoyée (fractions)
@@ -27,6 +32,9 @@ type Item = {
   imageUrl?: string      // sortie Gemini affichée
   versions: string[]
   refs: File[]           // images de référence ajoutées à la main (ex. personne à ajouter)
+  xlsRefs: Blob[]        // images collées dans l'Excel sur la ligne (colonne Référence : photos du produit réel)
+  gabarit?: string       // « attendre la validation du gabarit … (fichier) » : Num photo du visuel gabarit
+  validated?: string     // URL de la version validée, quand ce visuel sert de gabarit
   error?: string
   saved?: boolean
   showPrompt?: boolean
@@ -34,15 +42,31 @@ type Item = {
 
 const GEMINI_RATIOS: [string, number][] = [['1:1', 1], ['2:3', 2 / 3], ['3:2', 3 / 2], ['3:4', 3 / 4], ['4:3', 4 / 3], ['4:5', 4 / 5], ['5:4', 5 / 4], ['9:16', 9 / 16], ['16:9', 16 / 9], ['21:9', 21 / 9]]
 const PRICE: Record<string, number> = { '2K': 0.134, '4K': 0.24 }
+const MODELS = { pro: 'Gemini Pro Image (Nano Banana Pro)', nb3: 'Nano Banana 3' } as const
+type Model = keyof typeof MODELS
+const MAX_PACKSHOTS = 8
+const stemOf = (n: string) => n.replace(/\.[^.]+$/, '')
+/** Ligne validée par le client : rien à faire. Seule la 1re ligne compte (« prendre KD4GNP-1 (validé par le client) comme modèle » n'en est pas une). */
+const isValidatedRow = (remark: string) => { const first = remark.trim().split('\n')[0]; return /ne\s+pas\s+retoucher/i.test(first) || /^\W*valid[ée]/i.test(first) }
+const escRe = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+/** « attendre la validation du gabarit WA2SUN (Look_14_….jpg) » → Look_14_….jpg */
+const gabaritOf = (remark: string) => remark.match(/gabarit[^()\n]*\(([^)\n]+?\.(?:jpe?g|png|webp))\)/i)?.[1]?.trim()
+type Ref = { src: File | Blob | string; label: string }
 const MAX_SIDE = 4096
 
-export function buildLorealPrompt(remark: string, nRefs = 0) {
+export function buildLorealPrompt(remark: string, refs: number | string[] = 0) {
+  const labels = typeof refs === 'number' ? Array.from({ length: refs }, () => '') : refs
+  const nRefs = labels.length
   const lines = [
     `En gardant la colorimétrie de l'image, sa lumière, son contraste, son cadrage, sa composition, sa perspective, sa netteté et son grain strictement identiques, applique uniquement la retouche suivante : ${remark.trim().replace(/\s*\.$/, '')}.`,
-    "Ne modifie rien d'autre : mêmes personnes (visages, expressions, peau, cheveux, vêtements), mêmes objets, mêmes machines, même décor. Les zones retouchées sont reconstruites de façon réaliste et invisible, dans la continuité des matières autour (métal, sol, murs, peinture).",
+    "Ne modifie rien d'autre : mêmes personnes (visages, expressions, peau, cheveux, vêtements), mêmes objets, même décor. Les zones retouchées sont reconstruites de façon réaliste et invisible, dans la continuité des matières autour (métal, sol, murs, peinture).",
     "C'est une retouche photo professionnelle : la photo doit rester une vraie photographie, pas une image régénérée.",
   ]
-  if (nRefs > 0) lines.push(`L'image 1 est la photo à retoucher. ${nRefs > 1 ? `Les images 2 à ${nRefs + 1} sont des références` : "L'image 2 est une référence"} pour la retouche demandée (par exemple la personne à ajouter) : n'en reprends que ce qui est demandé, intégré à la lumière et à la colorimétrie de l'image 1.`)
+  if (nRefs > 0 && labels.some(Boolean)) {
+    lines.push("L'image 1 est la photo à retoucher. Les autres images sont des références :")
+    labels.forEach((l, i) => lines.push(`- Image ${i + 2} : ${l || 'référence pour la retouche demandée'}.`))
+    lines.push("N'en reprends que ce qui est demandé (forme, couleurs, matières, détails du produit), intégré à la lumière, à la perspective et à la colorimétrie de l'image 1. Ne copie jamais leur fond, leur cadrage ni leur éclairage.")
+  } else if (nRefs > 0) lines.push(`L'image 1 est la photo à retoucher. ${nRefs > 1 ? `Les images 2 à ${nRefs + 1} sont des références` : "L'image 2 est une référence"} pour la retouche demandée (par exemple la personne à ajouter) : n'en reprends que ce qui est demandé, intégré à la lumière et à la colorimétrie de l'image 1.`)
   return lines.join('\n')
 }
 
@@ -64,6 +88,7 @@ async function prepareInput(file: File) {
   c.width = Math.round(CW * s); c.height = Math.round(CH * s)
   const ctx = c.getContext('2d')!
   ctx.imageSmoothingQuality = 'high'
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height) // PNG transparents : fond blanc, pas noir
   const box: Box = { x: (CW - W) / 2 / CW, y: (CH - H) / 2 / CH, w: W / CW, h: H / CH }
   if (CW !== W || CH !== H) { // bords : la photo étirée et floutée
     ctx.filter = 'blur(40px)'; ctx.drawImage(bmp, 0, 0, c.width, c.height); ctx.filter = 'none'
@@ -103,6 +128,9 @@ export default function LorealTab() {
   const dirOutRef = useRef<any>(null)
   const [dirOut, setDirOut] = useState('')
   const [quality, setQuality] = useState('4K')
+  const [model, setModel] = useState<Model>('pro')
+  const packRef = useRef(new Map<string, File[]>())   // nom de sous-dossier (minuscules) → packshots
+  const [packInfo, setPackInfo] = useState('')
   const [concurrency, setConcurrency] = useState(2)
   const [running, setRunning] = useState(false)
   const stopRef = useRef(false)
@@ -123,6 +151,14 @@ export default function LorealTab() {
     const sheetNames = [...new Set(list.map(i => i.sheet.toLowerCase()))]
     return list.map(it => {
       const num = it.num.trim().toLowerCase()
+      // « Num photo » = nom complet du fichier (avec ou sans extension) → correspondance exacte d'abord
+      if (/[a-z]/i.test(num) && num.length > 6) {
+        const exact = keys.filter(k => baseName(k).toLowerCase() === num || stemOf(baseName(k)).toLowerCase() === stemOf(num))
+        if (exact.length) {
+          const fileName = exact.find(k => baseName(k).toLowerCase() === num) ?? exact[0]
+          return { ...it, fileName, enabled: it.enabled }
+        }
+      }
       const hits = keys.filter(k => {
         const stem = baseName(k).replace(/\.[^.]+$/, '').toLowerCase()
         return stem.endsWith(num) && !(/\d/.test(num[0]) && /\d/.test(stem[stem.length - num.length - 1] ?? ''))
@@ -140,7 +176,7 @@ export default function LorealTab() {
     if (!f) return
     setError(null); setXlsName(f.name); meta.current = new Map()
     try {
-      const sheets = await readXlsx(f)
+      const [sheets, images] = await Promise.all([readXlsx(f), readXlsxImages(f).catch(() => [])])
       let total = 0, noRemark = 0
       const list: Item[] = []
       const perSheet: string[] = []
@@ -151,27 +187,31 @@ export default function LorealTab() {
         const ci = h.findIndex(c => /num\s*photo/i.test(c.value))
         const ri = h.findIndex(c => /remarque/i.test(c.value))
         if (ri < 0) continue
+        const rowsData = sheet.rows
         // Notes hors tableau du type « On enlève les 4519 et D6093 » → ces numéros sont décochés
         const notes = sheet.rows.flatMap(r => r.filter((_, j) => j !== ci && j !== ri)).map(c => c.value).filter(v => /enl[eè]v|retir|supprim|pas [àa] faire/i.test(v) && !/remarque/i.test(v))
         const removed = new Set(notes.flatMap(v => v.match(/\b[A-Z]?\d{3,}\b/gi) ?? []).map(x => x.toLowerCase()))
         const noteFor = (num: string) => removed.has(num.toLowerCase().replace(/^_/, '')) ? notes.find(v => new RegExp(`\\b${num.replace(/^_/, '')}\\b`, 'i').test(v)) : undefined
         let n = 0
-        for (const r of sheet.rows.slice(header + 1)) {
+        for (const [k, r] of rowsData.slice(header + 1).entries()) {
+          const rowIdx = header + 1 + k
           const num = r[ci]?.value ?? ''
           if (!num) continue
           total++
           const remark = r[ri]?.value ?? ''
           if (!remark) { noRemark++; continue }
           const yellow = isYellow(r[ci]?.fill) || isYellow(r[ri]?.fill)
-          const excluded = noteFor(num)
-          list.push({ num, sheet: sheet.name, remark, yellow, excluded, enabled: !yellow && !excluded, status: 'pending', versions: [], refs: [] })
+          const excluded = isValidatedRow(remark) ? 'validé par le client – ne pas retoucher' : noteFor(num)
+          const xlsRefs = images.filter(im => im.sheet === sheet.name && im.row === rowIdx && im.col !== ci).map(im => im.blob)
+          list.push({ num, sheet: sheet.name, remark, yellow, excluded, enabled: !yellow && !excluded, status: 'pending', versions: [], refs: [], xlsRefs, gabarit: gabaritOf(remark) })
           n++
         }
         perSheet.push(`${sheet.name} : ${n}`)
       }
       if (!perSheet.length) throw new Error('Aucune feuille avec les colonnes « Num photo » et « Remarques ».')
       const y = list.filter(i => i.yellow).length, ex = list.filter(i => i.excluded).length
-      setRowsInfo(`${total} lignes · ${noRemark} sans remarque (ignorées) · ${list.length} à retoucher (${perSheet.join(', ')}) dont ${y} surlignées en jaune (déjà faites, décochées)${ex ? ` · ${ex} retirée(s) par une note de l'Excel` : ''}`)
+      const nImg = list.reduce((s, i) => s + i.xlsRefs.length, 0), nGab = list.filter(i => i.gabarit).length
+      setRowsInfo(`${total} lignes · ${noRemark} sans remarque (ignorées) · ${list.length} à retoucher (${perSheet.join(', ')}) dont ${y} surlignées en jaune (déjà faites, décochées)${ex ? ` · ${ex} retirée(s) (validées par le client ou note de l'Excel)` : ''}${nImg ? ` · ${nImg} image(s) de référence lue(s) dans l'Excel` : ''}${nGab ? ` · ${nGab} ligne(s) qui attendent un gabarit` : ''}`)
       setList(match(list))
     } catch (e: any) { setError(`Excel : ${e?.message ?? e}`) }
   }
@@ -183,9 +223,15 @@ export default function LorealTab() {
       const h = await window.showDirectoryPicker({ mode: 'read' })
       for (const d of dirsRef.current) if (await d.isSameEntry(h)) return
       let n = 0
-      for await (const [name, entry] of h.entries()) {
-        if (entry.kind === 'file' && /\.(jpe?g|png|webp)$/i.test(name)) { filesRef.current.set(`${h.name}/${name}`, await entry.getFile()); n++ }
+      // lecture en profondeur ; un même nom de fichier présent dans plusieurs sous-dossiers (ex. ALL + dossier du look) n'est gardé qu'une fois
+      const seen = new Set([...filesRef.current.keys()].map(k => baseName(k).toLowerCase()))
+      const walk = async (d: any, path: string) => {
+        for await (const [name, entry] of d.entries()) {
+          if (entry.kind === 'directory') await walk(entry, `${path}/${name}`)
+          else if (/\.(jpe?g|png|webp)$/i.test(name) && !seen.has(name.toLowerCase())) { seen.add(name.toLowerCase()); filesRef.current.set(`${path}/${name}`, await entry.getFile()); n++ }
+        }
       }
+      await walk(h, h.name)
       dirsRef.current = [...dirsRef.current, h]; dirInRef.current = h
       setDirIn(prev => `${prev ? prev + ' + ' : ''}${h.name} (${n})`); meta.current = new Map()
       setList(match(itemsRef.current.map(i => ({ ...i, enabled: !i.yellow && !i.excluded }))))
@@ -195,6 +241,54 @@ export default function LorealTab() {
     filesRef.current = new Map(); dirsRef.current = []; dirInRef.current = null; setDirIn(''); meta.current = new Map()
     setList(itemsRef.current.map(i => ({ ...i, fileName: undefined, enabled: !i.yellow && !i.excluded })))
   }
+  /** Dossier de packshots : chaque sous-dossier (ex. Look_05_WA2SUNINTENSEBLUE_Augustin, KD4GNP) → ses images. */
+  const pickPack = async () => {
+    try {
+      // @ts-ignore
+      const h = await window.showDirectoryPicker({ mode: 'read' })
+      const map = new Map<string, File[]>()
+      const walk = async (d: any) => {
+        const files: File[] = []
+        for await (const [name, entry] of d.entries()) {
+          if (entry.kind === 'directory') await walk(entry)
+          else if (/\.(jpe?g|png|webp)$/i.test(name) && !name.startsWith('.')) files.push(await entry.getFile())
+        }
+        if (files.length && d !== h) map.set(String(d.name).toLowerCase(), [...(map.get(String(d.name).toLowerCase()) ?? []), ...files].sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true })))
+      }
+      await walk(h)
+      packRef.current = map
+      setPackInfo(`${h.name} (${map.size} dossier${map.size > 1 ? 's' : ''})`); force(x => x + 1)
+    } catch (e: any) { if (e?.name !== 'AbortError') setError(`Packshots : ${e?.message ?? e}`) }
+  }
+  /** Packshots de la photo : sous-dossier dont le nom commence le nom de la photo (le plus long l'emporte). */
+  const packshotsFor = (it: Item): File[] => {
+    if (!it.fileName) return []
+    const stem = stemOf(baseName(it.fileName)).toLowerCase()
+    const key = [...packRef.current.keys()].filter(k => stem.startsWith(k) && (stem.length === k.length || /[^a-z0-9]/.test(stem[k.length]))).sort((a, b) => b.length - a.length)[0]
+    return key ? packRef.current.get(key)!.slice(0, MAX_PACKSHOTS) : []
+  }
+  const templateOf = (it: Item) => it.gabarit ? itemsRef.current.find(x => x.num.toLowerCase() === it.gabarit!.toLowerCase() || stemOf(x.num).toLowerCase() === stemOf(it.gabarit!).toLowerCase()) : undefined
+  /** Toutes les références d'une ligne, dans l'ordre d'envoi, avec leur description pour le prompt. */
+  const refsFor = (it: Item): Ref[] => {
+    const tpl = templateOf(it)
+    return [
+      ...packshotsFor(it).map(f => ({ src: f, label: `packshot du produit (photo client « ${f.name} ») : référence pour la forme, les couleurs et les détails exacts du produit` })),
+      ...it.xlsRefs.map(b => ({ src: b, label: 'photo du produit réel (fournie dans le brief de retouche) : référence de construction et de détails' })),
+      ...modelsFor(it),
+      ...(tpl?.validated ? [{ src: tpl.validated, label: `gabarit validé (${tpl.num}, déjà retouché) : reproduis EXACTEMENT la même forme d'accessoire que sur ce gabarit (proportions, épaisseurs, taille relative au visage), dans le coloris de l'image 1` }] : []),
+      ...it.refs.map(f => ({ src: f, label: '' })),
+    ]
+  }
+  /** Autres visuels cités par leur nom dans la consigne (ex. « prendre le visuel KD4GNP-1 comme modèle »), hors gabarit. */
+  const modelsFor = (it: Item): Ref[] => {
+    const tpl = templateOf(it)
+    return itemsRef.current.filter(x => x !== it && x !== tpl && new RegExp(`(?<![A-Za-z0-9])${escRe(stemOf(x.num))}(?![A-Za-z0-9])`, 'i').test(it.remark)).flatMap(x => {
+      const src = x.validated ?? x.imageUrl ?? (x.fileName ? filesRef.current.get(x.fileName) : undefined)
+      return src ? [{ src, label: `visuel modèle cité dans la consigne (« ${stemOf(x.num)} »${x.excluded ? ', validé par le client' : ''}) : reprends-en ce que la consigne demande (forme, volume, silhouette), sans copier le reste` }] : []
+    })
+  }
+  const waiting = (it: Item) => { const t = templateOf(it); return !!t && !t.validated }
+
   const pickOut = async () => {
     try {
       // @ts-ignore
@@ -238,10 +332,15 @@ export default function LorealTab() {
     }
   }
 
-  const uploads = useRef(new WeakMap<File, Promise<string>>())
-  const uploadRef = (f: File) => {
-    let p = uploads.current.get(f)
-    if (!p) { p = upload(`loreal-refs/${Date.now()}-${f.name}`, f, { access: 'public', handleUploadUrl: '/api/blob-upload', contentType: f.type || 'image/jpeg' }).then(b => b.url); uploads.current.set(f, p) }
+  const uploads = useRef(new WeakMap<Blob, Promise<string>>())
+  const uploadRef = (src: File | Blob | string) => {
+    if (typeof src === 'string') return Promise.resolve(src)
+    let p = uploads.current.get(src)
+    if (!p) {
+      const name = src instanceof File ? src.name : 'ref.jpg'
+      p = upload(`loreal-refs/${Date.now()}-${name}`, src, { access: 'public', handleUploadUrl: '/api/blob-upload', contentType: src.type || 'image/jpeg' }).then(b => b.url)
+      p.catch(() => uploads.current.delete(src)); uploads.current.set(src, p)
+    }
     return p
   }
 
@@ -252,10 +351,11 @@ export default function LorealTab() {
     update(idx, { status: 'running', error: undefined })
     try {
       const m = await prepared(idx)
-      const refUrls = [m.url, ...(await Promise.all(it.refs.map(uploadRef)))]
+      const refs = refsFor(it)
+      const refUrls = [m.url, ...(await Promise.all(refs.map(r => uploadRef(r.src))))]
       const resp = await fetch('/api/studio/free', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: buildLorealPrompt(it.remark, it.refs.length), refUrls, ratio: m.ratio, quality }),
+        body: JSON.stringify({ prompt: buildLorealPrompt(it.remark, refs.map(r => r.label)), refUrls, ratio: m.ratio, quality, model }),
       })
       const text = await resp.text()
       let json: any
@@ -270,7 +370,7 @@ export default function LorealTab() {
   }
 
   const runAll = async () => {
-    const queue = itemsRef.current.map((it, i) => ({ it, i })).filter(x => x.it.enabled && x.it.fileName && x.it.status !== 'done' && (!sheetFilter || x.it.sheet === sheetFilter)).map(x => x.i)
+    const queue = itemsRef.current.map((it, i) => ({ it, i })).filter(x => x.it.enabled && x.it.fileName && x.it.status !== 'done' && !waiting(x.it) && (!sheetFilter || x.it.sheet === sheetFilter)).map(x => x.i)
     if (!queue.length) return
     setRunning(true); stopRef.current = false
     const worker = async () => { while (queue.length && !stopRef.current) await generateOne(queue.shift()!) }
@@ -281,7 +381,8 @@ export default function LorealTab() {
   const stats = useMemo(() => {
     const shown = items.filter(i => !sheetFilter || i.sheet === sheetFilter)
     const on = shown.filter(i => i.enabled && i.fileName)
-    const todo = on.filter(i => i.status !== 'done')
+    const todo = on.filter(i => i.status !== 'done' && !waiting(i))
+    const wait = on.filter(i => i.status !== 'done' && waiting(i)).length
     const miss = new Map<string, number>()
     for (const i of items) if (!i.yellow && !i.excluded && !i.fileName) miss.set(i.sheet, (miss.get(i.sheet) ?? 0) + 1)
     const total = new Map<string, number>()
@@ -290,7 +391,7 @@ export default function LorealTab() {
       const n = miss.get(sh) ?? 0
       return n === 0 ? `✓ ${sh} : ${t}/${t} photos trouvées` : n === t ? `${sh} : aucune photo trouvée (dossier pas ajouté — ignoré)` : `${sh} : ${t - n}/${t} photos trouvées, ${n} introuvable(s)`
     })
-    return { on: on.length, done: shown.filter(i => i.status === 'done').length, todo: todo.length, missing }
+    return { on: on.length, done: shown.filter(i => i.status === 'done').length, todo: todo.length, wait, missing }
   }, [items, sheetFilter])
   const sheetList = useMemo(() => [...new Set(items.map(i => i.sheet))], [items])
 
@@ -308,6 +409,7 @@ export default function LorealTab() {
       <p style={{ fontSize: 13, color: '#6B7280', margin: '0 0 16px' }}>
         Retouche en série : chaque ligne de l&apos;Excel (toutes les feuilles) avec une <strong>Remarque</strong> → la photo dont le nom finit par le <strong>Num photo</strong> (ex. <code>_020</code> → <code>Rambouillet_020.jpg</code>) est retouchée par Gemini selon la remarque. Plusieurs dossiers possibles ; chaque ligne ne prend que des fichiers de sa feuille (un fichier qui contient « Melbourne » ne sert jamais à une ligne de la feuille Brisbane). Le filtre « Feuille » limite l'affichage et la génération à une ville.
         Les lignes <span style={{ background: '#FEF08A', padding: '0 3px' }}>surlignées en jaune</span> sont déjà faites : décochées.
+        Le Num photo peut aussi être le <strong>nom complet du fichier</strong> (dossiers lus en profondeur). Les lignes « validé par le client – ne pas retoucher » sont décochées, les images collées dans l&apos;Excel et les packshots (bouton 📦) sont joints en référence, et une ligne qui « attend la validation du gabarit » part une fois ce gabarit validé (bouton ✓ sur sa carte).
         Sortie : même nom, <strong>mêmes dimensions au pixel près</strong>, JPEG. ≈ {PRICE['4K']} $ par photo en 4K, {PRICE['2K']} $ en 2K.
       </p>
 
@@ -318,6 +420,7 @@ export default function LorealTab() {
         </label>
         <button onClick={pickIn} style={btn('#0D4A5C')} disabled={running}>🗂 {dirIn ? '+ Ajouter un dossier' : 'Dossier(s) des photos à retoucher'}</button>
         {dirIn && <span style={{ fontSize: 12, color: '#374151' }}>{dirIn} <button onClick={clearIn} disabled={running} style={{ ...inp, fontSize: 11, cursor: 'pointer', background: '#fff', padding: '2px 6px' }}>✕</button></span>}
+        <button onClick={pickPack} style={btn('#6B7A8A')} disabled={running} title="Optionnel : dossier des packshots client, un sous-dossier par look (ex. Look_05_…) ou par produit (ex. KD4GNP). Ils sont joints automatiquement en référence.">📦 {packInfo || 'Packshots (références)'}</button>
         <button onClick={pickOut} style={btn('#6B7A8A')} disabled={running}>📁 {dirOut || 'Dossier de sortie'}</button>
         {rowsInfo && <div style={{ width: '100%', fontSize: 12, color: '#374151' }}>✓ {rowsInfo}{stats.missing.length > 0 && dirIn && <div style={{ marginTop: 4 }}>{stats.missing.map(m => <div key={m} style={{ color: m.startsWith('✓') ? '#166534' : '#92400E' }}>{m}</div>)}</div>}</div>}
         {error && <div style={{ width: '100%', fontSize: 13, color: '#991B1B' }}>⚠ {error}</div>}
@@ -325,6 +428,12 @@ export default function LorealTab() {
 
       {items.length > 0 && (
         <div style={{ ...box, display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap', position: 'sticky', top: 0, zIndex: 2 }}>
+          <div>
+            <div style={{ fontSize: 11, color: '#6B7280', marginBottom: 4 }}>Modèle</div>
+            <select value={model} onChange={e => setModel(e.target.value as Model)} style={inp} disabled={running}>
+              {(Object.keys(MODELS) as Model[]).map(k => <option key={k} value={k}>{MODELS[k]}</option>)}
+            </select>
+          </div>
           <div>
             <div style={{ fontSize: 11, color: '#6B7280', marginBottom: 4 }}>Qualité Gemini</div>
             <select value={quality} onChange={e => setQuality(e.target.value)} style={inp} disabled={running}>
@@ -351,7 +460,8 @@ export default function LorealTab() {
           <button onClick={() => setAll(false)} style={{ ...inp, cursor: 'pointer', background: '#fff' }} disabled={running}>Tout décocher</button>
           <div style={{ flex: 1 }} />
           <div style={{ fontSize: 12, color: '#374151', textAlign: 'right' }}>
-            {stats.done}/{stats.on} faites · reste {stats.todo} ≈ {(stats.todo * PRICE[quality]).toFixed(2)} $
+            {stats.done}/{stats.on} faites · reste {stats.todo} ≈ {(stats.todo * PRICE[quality]).toFixed(2)} ${model === 'nb3' ? ' (tarif Pro, NB3 à confirmer)' : ''}
+            {stats.wait > 0 && <><br /><span style={{ color: '#92400E' }}>{stats.wait} en attente d&apos;un gabarit validé</span></>}
             {!dirOut && <><br /><span style={{ color: '#92400E' }}>pas de dossier de sortie : téléchargement manuel</span></>}
           </div>
           {running
@@ -379,7 +489,20 @@ export default function LorealTab() {
               </div>
               <textarea value={it.remark} onChange={e => update(idx, { remark: e.target.value })} disabled={running} rows={2}
                         style={{ ...inp, width: '100%', fontSize: 12, resize: 'vertical', boxSizing: 'border-box' }} />
-              {/photo|pj|personne/i.test(it.remark) && !it.refs.length && <div style={{ fontSize: 10, color: '#92400E', marginTop: 2 }}>⚠ la remarque parle d&apos;une photo jointe : ajoute-la en référence ci-dessous</div>}
+              {(() => {
+                const pk = packshotsFor(it).length, tpl = templateOf(it), md = modelsFor(it).length
+                if (!pk && !it.xlsRefs.length && !it.gabarit && !md) return null
+                return (
+                  <div style={{ fontSize: 11, color: '#374151', marginTop: 4 }}>
+                    Références jointes : {pk} packshot{pk > 1 ? 's' : ''}{it.xlsRefs.length ? ` · ${it.xlsRefs.length} photo(s) de l'Excel` : ''}{md ? ` · ${md} visuel(s) modèle cité(s)` : ''}
+                    {it.gabarit && (tpl
+                      ? tpl.validated ? <span style={{ color: '#166534' }}> · gabarit {tpl.num} ✓ validé (joint)</span>
+                        : <span style={{ color: '#92400E' }}> · ⏸ attend la validation du gabarit {tpl.num}</span>
+                      : <span style={{ color: '#92400E' }}> · gabarit {it.gabarit} absent de l&apos;Excel</span>)}
+                  </div>
+                )
+              })()}
+              {/photo|pj|personne/i.test(it.remark) && !it.refs.length && !it.xlsRefs.length && !packshotsFor(it).length && <div style={{ fontSize: 10, color: '#92400E', marginTop: 2 }}>⚠ la remarque parle d&apos;une photo jointe : ajoute-la en référence ci-dessous</div>}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginTop: 6 }}>
                 <div><div style={{ fontSize: 10, color: '#6B7280' }}>Avant</div>{file ? <Thumb file={file} /> : <div style={{ aspectRatio: '4/3', background: '#F3F4F6', borderRadius: 6 }} />}</div>
                 <div>
@@ -391,7 +514,12 @@ export default function LorealTab() {
               </div>
               {it.error && <div style={{ fontSize: 11, color: '#991B1B', marginTop: 4 }}>{it.error}</div>}
               <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                <button onClick={() => generateOne(idx)} disabled={it.status === 'running' || !it.fileName} style={small}>{it.versions.length ? '↻ Refaire' : '▶ Retoucher'}</button>
+                <button onClick={() => generateOne(idx)} disabled={it.status === 'running' || !it.fileName} style={small} title={waiting(it) ? 'Le gabarit n\'est pas encore validé : la retouche partira sans lui' : undefined}>{it.versions.length ? '↻ Refaire' : waiting(it) ? '▶ Retoucher sans gabarit' : '▶ Retoucher'}</button>
+                {it.imageUrl && itemsRef.current.some(x => templateOf(x) === it) && (
+                  it.validated === it.imageUrl
+                    ? <button onClick={() => update(idx, { validated: undefined })} style={{ ...small, background: '#DCFCE7' }} title="Annuler la validation du gabarit">✓ Gabarit validé</button>
+                    : <button onClick={() => update(idx, { validated: it.imageUrl })} style={{ ...small, borderColor: '#166534', color: '#166534' }} title="Cette version sert de modèle aux lignes qui attendent ce gabarit">✓ Valider comme gabarit</button>
+                )}
                 {it.imageUrl && <button onClick={() => saveVersion(idx, it.imageUrl!).catch(e => update(idx, { error: e?.message ?? String(e) }))} style={small}>{dirOut ? '💾 Enregistrer cette version' : '⬇ Télécharger'}</button>}
                 <label style={small}>
                   + Référence{it.refs.length ? ` (${it.refs.length})` : ''}
@@ -408,7 +536,7 @@ export default function LorealTab() {
                   ))}
                 </div>
               )}
-              {it.showPrompt && <pre style={{ whiteSpace: 'pre-wrap', fontSize: 10, background: '#F9FAFB', padding: 8, borderRadius: 6, marginTop: 8 }}>{buildLorealPrompt(it.remark, it.refs.length)}</pre>}
+              {it.showPrompt && <pre style={{ whiteSpace: 'pre-wrap', fontSize: 10, background: '#F9FAFB', padding: 8, borderRadius: 6, marginTop: 8 }}>{buildLorealPrompt(it.remark, refsFor(it).map(r => r.label))}</pre>}
             </div>
           )
         })}
