@@ -408,7 +408,7 @@ export default function LorealTab() {
 
   return (
     <div style={{ maxWidth: 1200 }}>
-      <h2 style={{ margin: '0 0 4px', color: '#0D4A5C' }}>💄 L&apos;ORÉAL</h2>
+      <h2 style={{ margin: '0 0 4px', color: '#0D4A5C' }}>📊 Correction via Excel</h2>
       <p style={{ fontSize: 13, color: '#6B7280', margin: '0 0 16px' }}>
         Retouche en série : chaque ligne de l&apos;Excel (toutes les feuilles) avec une <strong>Remarque</strong> → la photo dont le nom finit par le <strong>Num photo</strong> (ex. <code>_020</code> → <code>Rambouillet_020.jpg</code>) est retouchée par Gemini selon la remarque. Plusieurs dossiers possibles ; chaque ligne ne prend que des fichiers de sa feuille (un fichier qui contient « Melbourne » ne sert jamais à une ligne de la feuille Brisbane). Le filtre « Feuille » limite l'affichage et la génération à une ville.
         Les lignes <span style={{ background: '#FEF08A', padding: '0 3px' }}>surlignées en jaune</span> sont déjà faites : décochées.

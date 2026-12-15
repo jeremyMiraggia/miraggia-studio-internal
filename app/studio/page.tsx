@@ -38,7 +38,7 @@ const TABS = [
   { id: 'gold-silver',     label: '🥇 Golden Silver' },
   { id: 'lingerie',        label: '🩱 Lingerie' },
   { id: 'lingerie-visage', label: '👙 Lingerie Visage' },
-  { id: 'loreal',          label: "💄 L'ORÉAL" },
+  { id: 'loreal',          label: '📊 Correction via Excel' },
   { id: 'logo',            label: '🏷 Logo' },
   { id: 'flex',            label: '🧩 FLEX' },
   { id: 'pac',             label: '🔧 PAC' },
