@@ -1,7 +1,7 @@
 'use client'
 import { useEffect } from 'react'
 import { useRouter } from 'next/navigation'
-import { getCurrentProvider, getCurrentQuality, recordCost } from '@/lib/imageProviderClient'
+import { getCurrentEngine, getCurrentProvider, getCurrentQuality, getCurrentTab, recordCost, type ImageEngine } from '@/lib/imageProviderClient'
 
 export default function StudioLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter()
@@ -14,16 +14,21 @@ export default function StudioLayout({ children }: { children: React.ReactNode }
     window.fetch = async (...args) => {
       const url = typeof args[0] === 'string' ? args[0] : (args[0] as Request)?.url ?? ''
       const studioCall = typeof args[0] === 'string' && url.startsWith('/api/studio/')
+      const tab = getCurrentTab()
+      let engine: ImageEngine = getCurrentEngine()
       if (studioCall) {
         const headers = new Headers(args[1]?.headers)
-        headers.set('x-image-provider', getCurrentProvider())
-        headers.set('x-openai-quality', getCurrentQuality())
+        // Un onglet peut fixer lui-même le moteur (série lancée : le moteur ne change pas en cours de route)
+        const pinned = headers.get('x-image-engine') as ImageEngine | null
+        if (pinned) engine = pinned
+        headers.set('x-image-provider', pinned ? (pinned === 'openai' ? 'openai' : 'gemini') : getCurrentProvider())
+        if (!headers.has('x-openai-quality')) headers.set('x-openai-quality', getCurrentQuality())
         args = [args[0], { ...args[1], headers }]
       }
       const res = await orig(...args)
       // Coût réel des générations (calculé côté serveur d'après les tokens facturés)
       const cost = studioCall ? res.headers.get('x-image-cost') : null
-      if (cost !== null) recordCost(parseFloat(cost), parseInt(res.headers.get('x-image-calls') ?? '1', 10))
+      if (cost !== null) recordCost(parseFloat(cost), parseInt(res.headers.get('x-image-calls') ?? '1', 10), tab, engine)
       if (res.status === 401 && url.startsWith('/api/')) {
         router.push('/?expired=1')
       }

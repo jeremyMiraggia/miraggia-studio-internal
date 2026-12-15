@@ -2,8 +2,9 @@
 import { useEffect, useState } from 'react'
 import ProviderSwitch from '@/components/ui/ProviderSwitch'
 import {
-  loadTabProvider, saveTabProvider, loadTabQuality, saveTabQuality, setCurrent,
-  type ImageProvider, type OpenAIQuality,
+  loadTabProvider, saveTabProvider, loadTabQuality, saveTabQuality, loadTabGemini, saveTabGemini, setCurrent,
+  engineOf, GEMINI_CHOICE_TABS,
+  type GeminiModel, type ImageEngine, type ImageProvider, type OpenAIQuality,
 } from '@/lib/imageProviderClient'
 import SimpleTab     from '@/components/tabs/SimpleTab'
 import FreePromptTab from '@/components/tabs/FreePromptTab'
@@ -69,17 +70,25 @@ export default function StudioPage() {
   // Moteur d'image choisi, onglet par onglet (mémorisé dans le navigateur)
   const [providers, setProviders] = useState<Record<string, ImageProvider>>({})
   const [qualities, setQualities] = useState<Record<string, OpenAIQuality>>({})
+  const [geminis, setGeminis] = useState<Record<string, GeminiModel>>({})
   useEffect(() => {
     // ouverture directe d'un onglet : /studio?tab=insta (retour de la connexion Instagram)
     const t = new URLSearchParams(window.location.search).get('tab')
     if (t && TABS.some(x => x.id === t)) setTab(t)
     setProviders(Object.fromEntries(TABS.map(t => [t.id, loadTabProvider(t.id)])))
     setQualities(Object.fromEntries(TABS.map(t => [t.id, loadTabQuality(t.id)])))
+    setGeminis(Object.fromEntries(TABS.map(t => [t.id, loadTabGemini(t.id)])))
   }, [])
   const provider: ImageProvider = providers[tab] ?? 'gemini'
   const quality: OpenAIQuality = qualities[tab] ?? 'auto'
-  useEffect(() => { setCurrent(tab, IMAGE_TABS.has(tab) ? provider : 'gemini', quality) }, [tab, provider, quality])
+  const gemini: GeminiModel = geminis[tab] ?? 'pro'
+  useEffect(() => { setCurrent(tab, IMAGE_TABS.has(tab) ? provider : 'gemini', quality, gemini) }, [tab, provider, quality, gemini])
   const changeProvider = (p: ImageProvider) => { setProviders(prev => ({ ...prev, [tab]: p })); saveTabProvider(tab, p) }
+  /** Onglets à trois choix : ChatGPT / Gemini 3 / Gemini Pro. */
+  const changeEngine = (e: ImageEngine) => {
+    changeProvider(e === 'openai' ? 'openai' : 'gemini')
+    if (e !== 'openai') { setGeminis(prev => ({ ...prev, [tab]: e })); saveTabGemini(tab, e) }
+  }
   const changeQuality = (q: OpenAIQuality) => { setQualities(prev => ({ ...prev, [tab]: q })); saveTabQuality(tab, q) }
 
   return (
@@ -102,13 +111,17 @@ export default function StudioPage() {
             {IMAGE_TABS.has(t.id) && providers[t.id] === 'openai' && (
               <span title="Cet onglet génère via ChatGPT" style={{ marginLeft: 6, fontSize: 9, fontWeight: 700, color: '#fff', background: '#10A37F', borderRadius: 4, padding: '1px 4px', verticalAlign: 'middle' }}>GPT</span>
             )}
+            {IMAGE_TABS.has(t.id) && providers[t.id] !== 'openai' && geminis[t.id] === 'nb3' && (
+              <span title="Cet onglet génère via Gemini 3 (Nano Banana 3)" style={{ marginLeft: 6, fontSize: 9, fontWeight: 700, color: '#fff', background: '#4285F4', borderRadius: 4, padding: '1px 4px', verticalAlign: 'middle' }}>G3</span>
+            )}
           </div>
         ))}
       </div>
 
       {/* Content */}
       <div style={{ flex: 1, overflowY: 'auto', padding: 28 }}>
-        {IMAGE_TABS.has(tab) && <ProviderSwitch tab={tab} value={provider} onChange={changeProvider} quality={quality} onQualityChange={changeQuality} />}
+        {IMAGE_TABS.has(tab) && <ProviderSwitch tab={tab} value={provider} onChange={changeProvider} quality={quality} onQualityChange={changeQuality}
+          engine={GEMINI_CHOICE_TABS.has(tab) ? engineOf(provider, gemini) : undefined} onEngineChange={changeEngine} />}
         {tab === 'simple'          && <SimpleTab />}
         {tab === 'visage'          && <VisageTab />}
         {tab === 'gold-silver'     && <GoldSilverTab />}
