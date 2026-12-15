@@ -32,7 +32,7 @@ type Item = {
   status: Status
   imageUrl?: string      // version affichée
   engine?: ImageEngine   // moteur de la retouche en cours
-  engines?: Record<string, ImageEngine> // version (URL) → moteur qui l'a faite
+  made?: Record<string, string> // version (URL) → moteur et résolution (ex. « Gemini 3 · 2K »)
   versions: string[]
   refs: File[]           // images de référence ajoutées à la main (ex. personne à ajouter)
   xlsRefs: Blob[]        // images collées dans l'Excel sur la ligne (colonne Référence : photos du produit réel)
@@ -44,7 +44,11 @@ type Item = {
 }
 
 const GEMINI_RATIOS: [string, number][] = [['1:1', 1], ['2:3', 2 / 3], ['3:2', 3 / 2], ['3:4', 3 / 4], ['4:3', 4 / 3], ['4:5', 4 / 5], ['5:4', 5 / 4], ['9:16', 9 / 16], ['16:9', 16 / 9], ['21:9', 21 / 9]]
-const PRICE: Record<string, number> = { '2K': 0.134, '4K': 0.24 }
+const PRICE: Record<string, number> = { '1K': 0.134, '2K': 0.134, '4K': 0.24 } // Gemini Pro
+const RESOLUTIONS = ['1K', '2K', '4K'] as const
+type Resolution = typeof RESOLUTIONS[number]
+const RES_KEY = 'loreal-resolutions' // résolution mémorisée pour chaque moteur
+const DEFAULT_RES: Record<ImageEngine, Resolution> = { openai: '4K', nb3: '2K', pro: '4K' }
 const MAX_PACKSHOTS = 8
 const stemOf = (n: string) => n.replace(/\.[^.]+$/, '')
 /** Même écriture des accents (un « é » peut être codé en 1 ou 2 caractères, ex. fichiers venant d'un Mac), minuscules, espaces unifiés. */
@@ -134,11 +138,23 @@ export default function LorealTab() {
   const dirInRef = useRef<any>(null)
   const dirOutRef = useRef<any>(null)
   const [dirOut, setDirOut] = useState('')
-  const [quality, setQuality] = useState('4K')
   // Moteur choisi dans le bandeau du haut : ChatGPT, Gemini 3 ou Gemini Pro
   const engine = useSyncExternalStore<ImageEngine>(subscribeCurrentEngine, getCurrentEngine, () => 'pro')
   const engineName = ENGINE_LABELS[engine].name
-  const [runEngine, setRunEngine] = useState<ImageEngine>('pro') // moteur de la série en cours
+  const [resolutions, setResolutions] = useState(DEFAULT_RES)
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(RES_KEY) ?? '{}') ?? {}
+      setResolutions(prev => Object.fromEntries(Object.entries(prev).map(([e, r]) => [e, RESOLUTIONS.includes(saved[e]) ? saved[e] : r])) as Record<ImageEngine, Resolution>)
+    } catch { /* stockage indisponible */ }
+  }, [])
+  const quality = resolutions[engine]
+  const setQuality = (r: Resolution) => {
+    const next = { ...resolutions, [engine]: r }
+    setResolutions(next)
+    try { localStorage.setItem(RES_KEY, JSON.stringify(next)) } catch { /* stockage indisponible */ }
+  }
+  const [runLabel, setRunLabel] = useState('') // moteur et résolution de la série en cours
   const packRef = useRef(new Map<string, File[]>())   // nom de sous-dossier (minuscules) → packshots
   const [packInfo, setPackInfo] = useState('')
   const [concurrency, setConcurrency] = useState(2)
@@ -360,7 +376,7 @@ export default function LorealTab() {
 
   /* ----------- Génération ----------- */
   /** Moteur et qualité ChatGPT fixés au lancement : changer le bandeau ne modifie pas une série déjà partie. */
-  const generateOne = async (idx: number, eng: ImageEngine = engine, gptQuality = getCurrentQuality()) => {
+  const generateOne = async (idx: number, eng: ImageEngine = engine, res: Resolution = quality, gptQuality = getCurrentQuality()) => {
     const it = itemsRef.current[idx]
     if (!it?.fileName) return update(idx, { status: 'error', error: 'photo introuvable dans le dossier' })
     update(idx, { status: 'running', error: undefined, engine: eng })
@@ -370,14 +386,14 @@ export default function LorealTab() {
       const refUrls = [m.url, ...(await Promise.all(refs.map(r => uploadRef(r.src))))]
       const resp = await fetch('/api/studio/free', {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'x-image-engine': eng, 'x-openai-quality': gptQuality },
-        body: JSON.stringify({ prompt: buildLorealPrompt(it.remark, refs.map(r => r.label)), refUrls, ratio: m.ratio, quality, model: eng === 'openai' ? undefined : eng }),
+        body: JSON.stringify({ prompt: buildLorealPrompt(it.remark, refs.map(r => r.label)), refUrls, ratio: m.ratio, quality: res, model: eng === 'openai' ? undefined : eng }),
       })
       const text = await resp.text()
       let json: any
       try { json = JSON.parse(text) } catch { throw new Error(`HTTP ${resp.status} : ${text.replace(/<[^>]+>/g, ' ').trim().slice(0, 160)}`) }
       if (!resp.ok || !json.imageUrl) throw new Error(json.error || `HTTP ${resp.status}`)
       const versions = [...(itemsRef.current[idx]?.versions ?? []), json.imageUrl]
-      update(idx, { status: 'done', imageUrl: json.imageUrl, versions, engines: { ...itemsRef.current[idx]?.engines, [json.imageUrl]: eng }, saved: false })
+      update(idx, { status: 'done', imageUrl: json.imageUrl, versions, made: { ...itemsRef.current[idx]?.made, [json.imageUrl]: `${ENGINE_LABELS[eng].name} · ${res}` }, saved: false })
       if (dirOutRef.current) await saveVersion(idx, json.imageUrl)
     } catch (e: any) {
       update(idx, { status: 'error', error: e?.message ?? String(e) })
@@ -387,9 +403,9 @@ export default function LorealTab() {
   const runAll = async () => {
     const queue = itemsRef.current.map((it, i) => ({ it, i })).filter(x => x.it.enabled && x.it.fileName && x.it.status !== 'done' && !waiting(x.it) && (!sheetFilter || x.it.sheet === sheetFilter)).map(x => x.i)
     if (!queue.length) return
-    const eng = engine, gptQuality = getCurrentQuality()
-    setRunning(true); setRunEngine(eng); stopRef.current = false
-    const worker = async () => { while (queue.length && !stopRef.current) await generateOne(queue.shift()!, eng, gptQuality) }
+    const eng = engine, res = quality, gptQuality = getCurrentQuality()
+    setRunning(true); setRunLabel(`${ENGINE_LABELS[eng].name} · ${res}`); stopRef.current = false
+    const worker = async () => { while (queue.length && !stopRef.current) await generateOne(queue.shift()!, eng, res, gptQuality) }
     await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, worker))
     setRunning(false)
   }
@@ -426,7 +442,7 @@ export default function LorealTab() {
         Retouche en série : chaque ligne de l&apos;Excel (toutes les feuilles) avec une <strong>Remarque</strong> → la photo dont le nom finit par le <strong>Num photo</strong> (ex. <code>_020</code> → <code>Rambouillet_020.jpg</code>) est retouchée selon la remarque, par le moteur choisi dans le bandeau du haut (<strong>ChatGPT, Gemini 3 ou Gemini Pro</strong>). Plusieurs dossiers possibles ; chaque ligne ne prend que des fichiers de sa feuille (un fichier qui contient « Melbourne » ne sert jamais à une ligne de la feuille Brisbane). Le filtre « Feuille » limite l'affichage et la génération à une ville.
         Les lignes <span style={{ background: '#FEF08A', padding: '0 3px' }}>surlignées en jaune</span> sont déjà faites : décochées.
         Le Num photo peut aussi être le <strong>nom complet du fichier</strong> (dossiers lus en profondeur). Les lignes « validé par le client – ne pas retoucher » sont décochées, les images collées dans l&apos;Excel et les packshots (bouton 📦) sont joints en référence, et une ligne qui « attend la validation du gabarit » part une fois ce gabarit validé (bouton ✓ sur sa carte).
-        Sortie : même nom, <strong>mêmes dimensions au pixel près</strong>, JPEG. Gemini Pro : ≈ {PRICE['4K']} $ par photo en 4K, {PRICE['2K']} $ en 2K.
+        Sortie : même nom, <strong>mêmes dimensions au pixel près</strong>, JPEG. Gemini Pro : ≈ {PRICE['4K']} $ par photo en 4K, {PRICE['2K']} $ en 1K ou 2K.
       </p>
 
       <div style={{ ...box, display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -446,14 +462,17 @@ export default function LorealTab() {
         <div style={{ ...box, display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap', position: 'sticky', top: 0, zIndex: 2 }}>
           <div>
             <div style={{ fontSize: 11, color: '#6B7280', marginBottom: 4 }}>{running ? 'Série en cours avec' : 'Retouche via'}</div>
-            <div title="Se choisit dans le bandeau du haut" style={{ ...inp, background: '#E8F2F5', color: '#0D4A5C', fontWeight: 600 }}>{ENGINE_LABELS[running ? runEngine : engine].name}</div>
+            <div title="Se choisit dans le bandeau du haut" style={{ ...inp, background: '#E8F2F5', color: '#0D4A5C', fontWeight: 600 }}>{running ? runLabel : engineName}</div>
           </div>
           <div>
-            <div style={{ fontSize: 11, color: '#6B7280', marginBottom: 4 }}>Résolution</div>
-            <select value={quality} onChange={e => setQuality(e.target.value)} style={inp} disabled={running}>
-              <option value="4K">4K (recommandé, photos 6000 px)</option>
-              <option value="2K">2K</option>
-            </select>
+            <div style={{ fontSize: 11, color: '#6B7280', marginBottom: 4 }}>Qualité de sortie {engineName}</div>
+            <div style={{ display: 'flex', gap: 4 }}>
+              {RESOLUTIONS.map(r => (
+                <button key={r} onClick={() => setQuality(r)} disabled={running} aria-pressed={quality === r}
+                        title={r === '1K' ? 'Essais rapides : agrandi aux dimensions de la photo, donc moins net' : r === '2K' ? 'Photos jusqu’à environ 2500 px' : 'Grandes photos (ex. 6000 px)'}
+                        style={{ ...inp, fontWeight: 600, cursor: running ? 'default' : 'pointer', background: quality === r ? '#0D4A5C' : '#fff', color: quality === r ? '#fff' : '#374151', border: `1px solid ${quality === r ? '#0D4A5C' : '#D1D5DB'}` }}>{r}</button>
+              ))}
+            </div>
           </div>
           <div>
             <div style={{ fontSize: 11, color: '#6B7280', marginBottom: 4 }}>Parallèle</div>
@@ -520,7 +539,7 @@ export default function LorealTab() {
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginTop: 6 }}>
                 <div><div style={{ fontSize: 10, color: '#6B7280' }}>Avant</div>{file ? <Thumb file={file} /> : <div style={{ aspectRatio: '4/3', background: '#F3F4F6', borderRadius: 6 }} />}</div>
                 <div>
-                  <div style={{ fontSize: 10, color: '#6B7280' }}>Après{it.imageUrl && it.engines?.[it.imageUrl] ? ` · ${ENGINE_LABELS[it.engines[it.imageUrl]].name}` : ''}</div>
+                  <div style={{ fontSize: 10, color: '#6B7280' }}>Après{it.imageUrl && it.made?.[it.imageUrl] ? ` · ${it.made[it.imageUrl]}` : ''}</div>
                   <div style={{ position: 'relative' }}>
                   {it.imageUrl
                     ? <a href={it.imageUrl} target="_blank" rel="noreferrer"><img src={it.imageUrl} alt="" style={{ width: '100%', borderRadius: 6 }} /></a>
@@ -535,7 +554,7 @@ export default function LorealTab() {
               </div>
               {it.error && <div style={{ fontSize: 11, color: '#991B1B', marginTop: 4 }}>{it.error}</div>}
               <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-                <button onClick={() => generateOne(idx)} disabled={it.status === 'running' || !it.fileName} style={small} title={waiting(it) ? 'Le gabarit n\'est pas encore validé : la retouche partira sans lui' : `Retouche via ${engineName}`}>{it.versions.length ? '↻ Refaire' : waiting(it) ? '▶ Retoucher sans gabarit' : '▶ Retoucher'}</button>
+                <button onClick={() => generateOne(idx)} disabled={it.status === 'running' || !it.fileName} style={small} title={waiting(it) ? 'Le gabarit n\'est pas encore validé : la retouche partira sans lui' : `Retouche via ${engineName} en ${quality}`}>{it.versions.length ? '↻ Refaire' : waiting(it) ? '▶ Retoucher sans gabarit' : '▶ Retoucher'}</button>
                 {it.imageUrl && itemsRef.current.some(x => templateOf(x) === it) && (
                   it.validated === it.imageUrl
                     ? <button onClick={() => update(idx, { validated: undefined })} style={{ ...small, background: '#DCFCE7' }} title="Annuler la validation du gabarit">✓ Gabarit validé</button>
@@ -552,7 +571,7 @@ export default function LorealTab() {
               {it.versions.length > 1 && (
                 <div style={{ display: 'flex', gap: 4, marginTop: 6 }}>
                   {it.versions.map((v, i) => (
-                    <img key={v} src={v} alt="" onClick={() => update(idx, { imageUrl: v, saved: false })} title={`Version ${i + 1}${it.engines?.[v] ? ` · ${ENGINE_LABELS[it.engines[v]].name}` : ''}`}
+                    <img key={v} src={v} alt="" onClick={() => update(idx, { imageUrl: v, saved: false })} title={`Version ${i + 1}${it.made?.[v] ? ` · ${it.made[v]}` : ''}`}
                          style={{ width: 48, height: 36, objectFit: 'cover', borderRadius: 3, cursor: 'pointer', outline: v === it.imageUrl ? '2px solid #0D4A5C' : 'none' }} />
                   ))}
                 </div>
