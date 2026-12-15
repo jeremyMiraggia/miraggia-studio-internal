@@ -47,6 +47,12 @@ const MODELS = { pro: 'Gemini Pro Image (Nano Banana Pro)', nb3: 'Nano Banana 3'
 type Model = keyof typeof MODELS
 const MAX_PACKSHOTS = 8
 const stemOf = (n: string) => n.replace(/\.[^.]+$/, '')
+/** Même écriture des accents (un « é » peut être codé en 1 ou 2 caractères, ex. fichiers venant d'un Mac), minuscules, espaces unifiés. */
+const nfc = (x: string) => x.normalize('NFC').toLowerCase().replace(/\s+/g, ' ').trim()
+/** Comparaison sans tenir compte des accents : « détail » = « detail ». */
+const norm = (x: string) => nfc(x).normalize('NFD').replace(/[̀-ͯ]/g, '')
+/** Nom sans accent ni caractère spécial, pour le stockage en ligne. */
+const asciiName = (x: string) => norm(x).replace(/[^a-z0-9._-]+/g, '_')
 /** Ligne validée par le client : rien à faire. Seule la 1re ligne compte (« prendre KD4GNP-1 (validé par le client) comme modèle » n'en est pas une). */
 const isValidatedRow = (remark: string) => { const first = remark.trim().split('\n')[0]; return /ne\s+pas\s+retoucher/i.test(first) || /^\W*valid[ée]/i.test(first) }
 const escRe = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -151,25 +157,29 @@ export default function LorealTab() {
    *  Si plusieurs dossiers ont le même numéro (ex. D6001), on prend le fichier dont le nom contient l'onglet Excel (Brisbane…). */
   const match = (list: Item[]) => {
     const keys = [...filesRef.current.keys()]
-    const sheetNames = [...new Set(list.map(i => i.sheet.toLowerCase()))]
+    const sheetNames = [...new Set(list.map(i => norm(i.sheet)))]
     return list.map(it => {
-      const num = it.num.trim().toLowerCase()
+      const num = norm(it.num)
       // « Num photo » = nom complet du fichier (avec ou sans extension) → correspondance exacte d'abord
-      if (/[a-z]/i.test(num) && num.length > 6) {
-        const exact = keys.filter(k => baseName(k).toLowerCase() === num || stemOf(baseName(k)).toLowerCase() === stemOf(num))
-        if (exact.length) {
-          const fileName = exact.find(k => baseName(k).toLowerCase() === num) ?? exact[0]
-          return { ...it, fileName, enabled: it.enabled }
-        }
+      // (accents identiques en priorité, puis sans tenir compte des accents)
+      const raw = nfc(it.num)
+      const noExt = (x: string) => x.replace(/\.(jpe?g|png|webp|tiff?|psd|heic)$/, '') // « 2.1 » n'a pas d'extension
+      const tests: ((b: string) => boolean)[] = [
+        b => nfc(b) === raw, b => nfc(stemOf(b)) === raw || nfc(stemOf(b)) === noExt(raw),
+        b => norm(b) === num, b => norm(stemOf(b)) === num || norm(stemOf(b)) === noExt(num),
+      ]
+      for (const t of tests) {
+        const fileName = keys.find(k => t(baseName(k)))
+        if (fileName) return { ...it, fileName }
       }
       const hits = keys.filter(k => {
-        const stem = baseName(k).replace(/\.[^.]+$/, '').toLowerCase()
+        const stem = norm(stemOf(baseName(k)))
         return stem.endsWith(num) && !(/\d/.test(num[0]) && /\d/.test(stem[stem.length - num.length - 1] ?? ''))
       })
-      const sheet = it.sheet.toLowerCase()
+      const sheet = norm(it.sheet)
       const others = sheetNames.filter(n => n !== sheet)
-      const ok = hits.filter(k => { const b = baseName(k).toLowerCase(); return b.includes(sheet) || !others.some(o => b.includes(o)) })
-      const fileName = ok.find(k => baseName(k).toLowerCase().includes(sheet)) ?? ok[0]
+      const ok = hits.filter(k => { const b = norm(baseName(k)); return b.includes(sheet) || !others.some(o => b.includes(o)) })
+      const fileName = ok.find(k => norm(baseName(k)).includes(sheet)) ?? ok[0]
       return { ...it, fileName, enabled: it.enabled && (!keys.length || !!fileName) }
     })
   }
@@ -227,11 +237,11 @@ export default function LorealTab() {
       for (const d of dirsRef.current) if (await d.isSameEntry(h)) return
       let n = 0
       // lecture en profondeur ; un même nom de fichier présent dans plusieurs sous-dossiers (ex. ALL + dossier du look) n'est gardé qu'une fois
-      const seen = new Set([...filesRef.current.keys()].map(k => baseName(k).toLowerCase()))
+      const seen = new Set([...filesRef.current.keys()].map(k => nfc(baseName(k))))
       const walk = async (d: any, path: string) => {
         for await (const [name, entry] of d.entries()) {
           if (entry.kind === 'directory') await walk(entry, `${path}/${name}`)
-          else if (/\.(jpe?g|png|webp)$/i.test(name) && !seen.has(name.toLowerCase())) { seen.add(name.toLowerCase()); filesRef.current.set(`${path}/${name}`, await entry.getFile()); n++ }
+          else if (/\.(jpe?g|png|webp)$/i.test(name) && !seen.has(nfc(name))) { seen.add(nfc(name)); filesRef.current.set(`${path}/${name}`, await entry.getFile()); n++ }
         }
       }
       await walk(h, h.name)
@@ -256,7 +266,7 @@ export default function LorealTab() {
           if (entry.kind === 'directory') await walk(entry)
           else if (/\.(jpe?g|png|webp)$/i.test(name) && !name.startsWith('.')) files.push(await entry.getFile())
         }
-        if (files.length && d !== h) map.set(String(d.name).toLowerCase(), [...(map.get(String(d.name).toLowerCase()) ?? []), ...files].sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true })))
+        if (files.length && d !== h) map.set(norm(String(d.name)), [...(map.get(norm(String(d.name))) ?? []), ...files].sort((a, b) => a.name.localeCompare(b.name, 'fr', { numeric: true })))
       }
       await walk(h)
       packRef.current = map
@@ -266,11 +276,11 @@ export default function LorealTab() {
   /** Packshots de la photo : sous-dossier dont le nom commence le nom de la photo (le plus long l'emporte). */
   const packshotsFor = (it: Item): File[] => {
     if (!it.fileName) return []
-    const stem = stemOf(baseName(it.fileName)).toLowerCase()
+    const stem = norm(stemOf(baseName(it.fileName)))
     const key = [...packRef.current.keys()].filter(k => stem.startsWith(k) && (stem.length === k.length || /[^a-z0-9]/.test(stem[k.length]))).sort((a, b) => b.length - a.length)[0]
     return key ? packRef.current.get(key)!.slice(0, MAX_PACKSHOTS) : []
   }
-  const templateOf = (it: Item) => it.gabarit ? itemsRef.current.find(x => x.num.toLowerCase() === it.gabarit!.toLowerCase() || stemOf(x.num).toLowerCase() === stemOf(it.gabarit!).toLowerCase()) : undefined
+  const templateOf = (it: Item) => it.gabarit ? itemsRef.current.find(x => norm(x.num) === norm(it.gabarit!) || norm(stemOf(x.num)) === norm(stemOf(it.gabarit!))) : undefined
   /** Toutes les références d'une ligne, dans l'ordre d'envoi, avec leur description pour le prompt. */
   const refsFor = (it: Item): Ref[] => {
     const tpl = templateOf(it)
@@ -285,7 +295,7 @@ export default function LorealTab() {
   /** Autres visuels cités par leur nom dans la consigne (ex. « prendre le visuel KD4GNP-1 comme modèle »), hors gabarit. */
   const modelsFor = (it: Item): Ref[] => {
     const tpl = templateOf(it)
-    return itemsRef.current.filter(x => x !== it && x !== tpl && new RegExp(`(?<![A-Za-z0-9])${escRe(stemOf(x.num))}(?![A-Za-z0-9])`, 'i').test(it.remark)).flatMap(x => {
+    return itemsRef.current.filter(x => x !== it && x !== tpl && new RegExp(`(?<![A-Za-z0-9])${escRe(norm(stemOf(x.num)))}(?![A-Za-z0-9])`, 'i').test(norm(it.remark))).flatMap(x => {
       const src = x.validated ?? x.imageUrl ?? (x.fileName ? filesRef.current.get(x.fileName) : undefined)
       return src ? [{ src, label: `visuel modèle cité dans la consigne (« ${stemOf(x.num)} »${x.excluded ? ', validé par le client' : ''}) : reprends-en ce que la consigne demande (forme, volume, silhouette), sans copier le reste` }] : []
     })
@@ -311,7 +321,7 @@ export default function LorealTab() {
       const file = it.fileName ? filesRef.current.get(it.fileName) : undefined
       if (!file) return Promise.reject(new Error('photo introuvable dans le dossier'))
       p = prepareInput(file).then(async x => {
-        const b = await upload(`loreal-inputs/${Date.now()}-${file.name}`, x.blob, { access: 'public', handleUploadUrl: '/api/blob-upload', contentType: 'image/jpeg' })
+        const b = await upload(`loreal-inputs/${Date.now()}-${asciiName(file.name)}`, x.blob, { access: 'public', handleUploadUrl: '/api/blob-upload', contentType: 'image/jpeg' })
         return { url: b.url, ratio: x.ratio, box: x.box, W: x.W, H: x.H }
       })
       meta.current.set(idx, p)
@@ -341,7 +351,7 @@ export default function LorealTab() {
     let p = uploads.current.get(src)
     if (!p) {
       const name = src instanceof File ? src.name : 'ref.jpg'
-      p = upload(`loreal-refs/${Date.now()}-${name}`, src, { access: 'public', handleUploadUrl: '/api/blob-upload', contentType: src.type || 'image/jpeg' }).then(b => b.url)
+      p = upload(`loreal-refs/${Date.now()}-${asciiName(name)}`, src, { access: 'public', handleUploadUrl: '/api/blob-upload', contentType: src.type || 'image/jpeg' }).then(b => b.url)
       p.catch(() => uploads.current.delete(src)); uploads.current.set(src, p)
     }
     return p
