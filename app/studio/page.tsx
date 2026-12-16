@@ -13,21 +13,15 @@ import LinTab        from '@/components/tabs/LinTab'
 import VideoTab      from '@/components/tabs/VideoTab'
 import NotionTab        from '@/components/tabs/NotionTab'
 import NotionInternalTab from '@/components/tabs/NotionInternalTab'
-import CompositeTab      from '@/components/tabs/CompositeTab'
-import PipelineTab       from '@/components/tabs/PipelineTab'
-import PipelineV2TestTab from '@/components/tabs/PipelineV2TestTab'
-import ECommerceNewTechTab from '@/components/tabs/ECommerceNewTechTab'
 import GhostFSTab from '@/components/tabs/GhostFSTab'
 import NatureMorteTab from '@/components/tabs/NatureMorteTab'
 import VisageTab from '@/components/tabs/VisageTab'
 import GoldSilverTab from '@/components/tabs/GoldSilverTab'
 import GabaritTab from '@/components/tabs/GabaritTab'
 import GrainTab from '@/components/tabs/GrainTab'
-import LingerieTab from '@/components/tabs/LingerieTab'
 import LingerieVisageTab from '@/components/tabs/LingerieVisageTab'
 import LorealTab from '@/components/tabs/LorealTab'
 import LogoFixTab from '@/components/tabs/LogoFixTab'
-import FlexTab from '@/components/tabs/FlexTab'
 import PacTab from '@/components/tabs/PacTab'
 import MarketingAssetsTab from '@/components/tabs/MarketingAssetsTab'
 import InstaTab from '@/components/tabs/InstaTab'
@@ -37,11 +31,9 @@ const TABS = [
   { id: 'simple',          label: '🖼️ Simple' },
   { id: 'visage',          label: '🎭 Visage' },
   { id: 'gold-silver',     label: '🥇 Golden Silver' },
-  { id: 'lingerie',        label: '🩱 Lingerie' },
   { id: 'lingerie-visage', label: '👙 Lingerie Visage' },
   { id: 'loreal',          label: '📊 Correction via Excel' },
   { id: 'logo',            label: '🏷 Logo' },
-  { id: 'flex',            label: '🧩 FLEX' },
   { id: 'pac',             label: '🔧 PAC' },
   { id: 'marketing',       label: '📣 Marketing assets' },
   { id: 'brief',           label: '🎁 Brief + instructions' },
@@ -50,10 +42,6 @@ const TABS = [
   { id: 'grain',           label: '🎞️ Grain' },
   { id: 'notion',          label: '📥 Notion' },
   { id: 'notion-internal', label: '📥 Notion Internal' },
-  { id: 'composite',       label: '🎯 Composite' },
-  { id: 'pipeline',        label: '🔬 Pipeline (fond exact)' },
-  { id: 'pipeline-v2',     label: '🧪 Pipeline V2 Test' },
-  { id: 'ecom-newtech',    label: '🛍 E-Com New Tech' },
   { id: 'ghost-fs',        label: '👻 Ghost F&S' },
   { id: 'nature-morte',    label: '🍃 Nature Morte' },
   { id: 'lin',             label: '🧺 Lin' },
@@ -125,11 +113,9 @@ export default function StudioPage() {
         {tab === 'simple'          && <SimpleTab />}
         {tab === 'visage'          && <VisageTab />}
         {tab === 'gold-silver'     && <GoldSilverTab />}
-        {tab === 'lingerie'        && <LingerieTab />}
         {tab === 'lingerie-visage' && <LingerieVisageTab />}
         {tab === 'loreal'          && <LorealTab />}
         {tab === 'logo'            && <LogoFixTab />}
-        {tab === 'flex'            && <FlexTab />}
         {tab === 'pac'             && <PacTab />}
         {tab === 'marketing'       && <MarketingAssetsTab />}
         {tab === 'brief'           && <BriefTab />}
@@ -138,10 +124,6 @@ export default function StudioPage() {
         {tab === 'grain'           && <GrainTab />}
         {tab === 'notion'          && <NotionTab />}
         {tab === 'notion-internal' && <NotionInternalTab />}
-        {tab === 'composite'       && <CompositeTab />}
-        {tab === 'pipeline'        && <PipelineTab />}
-        {tab === 'pipeline-v2'     && <PipelineV2TestTab />}
-        {tab === 'ecom-newtech'    && <ECommerceNewTechTab />}
         {tab === 'ghost-fs'        && <GhostFSTab />}
         {tab === 'nature-morte'    && <NatureMorteTab />}
         {tab === 'lin'             && <LinTab />}
