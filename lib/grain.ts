@@ -149,10 +149,12 @@ export async function decodeFile(file: File): Promise<ImageData> {
   return img
 }
 
-/** Décode le fichier, applique le grain, ré-encode dans le format d'origine (JPEG 95 %, PNG, WebP 95 %). */
-export async function grainFile(file: File, p: GrainParams, seed: number): Promise<GrainOutput> {
+export const grainFile = (file: File, p: GrainParams, seed: number) => processFile(file, img => applyGrain(img, p, seed))
+
+/** Décode le fichier, applique le traitement, ré-encode dans le format d'origine (JPEG 95 %, PNG, WebP 95 %). */
+export async function processFile(file: File, apply: (img: ImageData) => void): Promise<GrainOutput> {
   const img = await decodeFile(file)
-  applyGrain(img, p, seed)
+  apply(img)
   const canvas = document.createElement('canvas')
   canvas.width = img.width; canvas.height = img.height
   const ctx = canvas.getContext('2d')

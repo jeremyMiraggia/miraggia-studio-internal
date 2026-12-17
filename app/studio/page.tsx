@@ -19,6 +19,7 @@ import VisageTab from '@/components/tabs/VisageTab'
 import GoldSilverTab from '@/components/tabs/GoldSilverTab'
 import GabaritTab from '@/components/tabs/GabaritTab'
 import GrainTab from '@/components/tabs/GrainTab'
+import ColorTab from '@/components/tabs/ColorTab'
 import LingerieVisageTab from '@/components/tabs/LingerieVisageTab'
 import LorealTab from '@/components/tabs/LorealTab'
 import LogoFixTab from '@/components/tabs/LogoFixTab'
@@ -40,6 +41,7 @@ const TABS = [
   { id: 'insta',           label: '📸 INSTA' },
   { id: 'gabarit',         label: '📐 Gabarit' },
   { id: 'grain',           label: '🎞️ Grain' },
+  { id: 'couleur',         label: '🎨 Couleur' },
   { id: 'notion',          label: '📥 Notion' },
   { id: 'notion-internal', label: '📥 Notion Internal' },
   { id: 'ghost-fs',        label: '👻 Ghost F&S' },
@@ -50,8 +52,8 @@ const TABS = [
   { id: 'extract',         label: '🔍 Extracteur' },
 ]
 
-/** Onglets qui génèrent des images via Gemini / ChatGPT (Grain, Video, Extracteur n'en génèrent pas ; Lingerie Visage passe par Seedream) → interrupteur. */
-const IMAGE_TABS = new Set(TABS.map(t => t.id).filter(id => !['grain', 'video', 'extract', 'lingerie-visage', 'logo', 'insta'].includes(id)))
+/** Onglets qui génèrent des images via Gemini / ChatGPT (Grain, Couleur, Video, Extracteur n'en génèrent pas ; Lingerie Visage passe par Seedream) → interrupteur. */
+const IMAGE_TABS = new Set(TABS.map(t => t.id).filter(id => !['grain', 'couleur', 'video', 'extract', 'lingerie-visage', 'logo', 'insta'].includes(id)))
 
 export default function StudioPage() {
   const [tab, setTab] = useState('simple')
@@ -122,6 +124,7 @@ export default function StudioPage() {
         {tab === 'insta'           && <InstaTab />}
         {tab === 'gabarit'         && <GabaritTab />}
         {tab === 'grain'           && <GrainTab />}
+        {tab === 'couleur'         && <ColorTab />}
         {tab === 'notion'          && <NotionTab />}
         {tab === 'notion-internal' && <NotionInternalTab />}
         {tab === 'ghost-fs'        && <GhostFSTab />}

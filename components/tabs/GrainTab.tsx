@@ -8,11 +8,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import JSZip from 'jszip'
 import { applyGrain, decodeFile, grainFile, hashSeed, outputType, DEFAULT_GRAIN, type GrainParams } from '@/lib/grain'
+import { filesFromDrop, isImage } from '@/lib/dropImages'
 
 type Status = 'pending' | 'running' | 'done' | 'error'
 type Item = { file: File; path: string; thumbUrl: string; status: Status; outBlob?: Blob; error?: string }
 
-const IMAGE_RE = /\.(jpe?g|png|webp|avif|bmp)$/i
 const PRESETS: { label: string; p: Partial<GrainParams> }[] = [
   { label: 'Très léger', p: { intensity: 5, size: 0.7 } },
   { label: 'Léger',  p: { intensity: 12, size: 1 } },
@@ -24,30 +24,6 @@ const PRESETS: { label: string; p: Partial<GrainParams> }[] = [
 const toSlider = (i: number) => Math.sqrt(Math.max(0, i) * 100)
 const fromSlider = (s: number) => { const i = (s * s) / 100; return i < 10 ? Math.round(i * 10) / 10 : Math.round(i) }
 const fmt = (i: number) => (i < 10 ? i.toFixed(1) : String(Math.round(i)))
-
-const isImage = (f: File) => !f.name.startsWith('.') && (IMAGE_RE.test(f.name) || (f.type.startsWith('image/') && f.type !== 'image/gif'))
-
-/** Parcourt un drop (fichiers et/ou dossiers, récursif). webkitGetAsEntry doit être appelé avant tout await. */
-async function filesFromDrop(dt: DataTransfer): Promise<{ file: File; path: string }[]> {
-  const entries = Array.from(dt.items).map(i => i.webkitGetAsEntry?.()).filter(Boolean) as any[]
-  if (!entries.length) return Array.from(dt.files).map(f => ({ file: f, path: f.name }))
-  const out: { file: File; path: string }[] = []
-  const walk = async (entry: any, prefix: string): Promise<void> => {
-    if (entry.isFile) {
-      const f: File = await new Promise((res, rej) => entry.file(res, rej))
-      out.push({ file: f, path: prefix + f.name })
-    } else if (entry.isDirectory) {
-      const reader = entry.createReader()
-      for (;;) {
-        const batch: any[] = await new Promise((res, rej) => reader.readEntries(res, rej))
-        if (!batch.length) break
-        for (const e of batch) await walk(e, `${prefix}${entry.name}/`)
-      }
-    }
-  }
-  for (const e of entries) await walk(e, '')
-  return out
-}
 
 function outputPath(it: Item, suffix: boolean) {
   const type = outputType(it.file)
