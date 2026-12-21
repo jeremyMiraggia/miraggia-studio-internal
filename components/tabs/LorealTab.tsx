@@ -11,12 +11,15 @@
  * à la ligne ; dossier de packshots optionnel (sous-dossier dont le nom commence la photo → packshots joints) ;
  * « attendre la validation du gabarit … (fichier) » : la ligne attend que ce visuel soit validé, puis le reçoit en référence.
  *
+ * ZIP de corrections (revues client de app.miraggia.com) : Excel, visuels, packshots et pièces jointes lus en une fois.
+ *
  * Format de sortie = format d'entrée, au pixel près : l'image est complétée (bords flous) jusqu'au
  * ratio Gemini le plus proche, puis la sortie est recadrée sur la zone d'origine et remise aux dimensions d'origine.
  */
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ENGINE_LABELS, getCurrentEngine, getCurrentQuality, subscribeCurrentEngine, type ImageEngine } from '@/lib/imageProviderClient'
 import { upload } from '@vercel/blob/client'
+import { openCorrectionZip } from '@/lib/correctionZip'
 import { readXlsx, readXlsxImages, isYellow } from '@/lib/xlsxRead'
 
 type Status = 'pending' | 'running' | 'done' | 'error'
@@ -50,6 +53,7 @@ type Resolution = typeof RESOLUTIONS[number]
 const RES_KEY = 'loreal-resolutions' // résolution mémorisée pour chaque moteur
 const DEFAULT_RES: Record<ImageEngine, Resolution> = { openai: '4K', nb3: '2K', pro: '4K' }
 const MAX_PACKSHOTS = 8
+const MAX_REFS = 13 // 14 images au total avec la photo : les pièces jointes du client passent avant les packshots
 const stemOf = (n: string) => n.replace(/\.[^.]+$/, '')
 /** Même écriture des accents (un « é » peut être codé en 1 ou 2 caractères, ex. fichiers venant d'un Mac), minuscules, espaces unifiés. */
 const nfc = (x: string) => x.normalize('NFC').toLowerCase().replace(/\s+/g, ' ').trim()
@@ -157,6 +161,10 @@ export default function LorealTab() {
   const [runLabel, setRunLabel] = useState('') // moteur et résolution de la série en cours
   const packRef = useRef(new Map<string, File[]>())   // nom de sous-dossier (minuscules) → packshots
   const [packInfo, setPackInfo] = useState('')
+  const joinRef = useRef(new Map<string, File[]>())   // ZIP : nom du visuel → pièces jointes du client
+  const [zipInfo, setZipInfo] = useState('')
+  const [zipBusy, setZipBusy] = useState(false)
+  const [over, setOver] = useState(false)
   const [concurrency, setConcurrency] = useState(2)
   const [running, setRunning] = useState(false)
   const stopRef = useRef(false)
@@ -246,6 +254,32 @@ export default function LorealTab() {
     } catch (e: any) { setError(`Excel : ${e?.message ?? e}`) }
   }
 
+  /* ----------- ZIP complet (Excel + visuels + packshots + pièces jointes) ----------- */
+  const handleZip = async (f?: File) => {
+    if (!f || running || zipBusy || itemsRef.current.some(i => i.status === 'running')) return
+    setZipBusy(true); setError(null)
+    try {
+      const z = await openCorrectionZip(f)
+      if (!z.xlsx && !z.visuals.size) throw new Error('ni Excel ni image dedans.')
+      // Le ZIP remplace tout ce qui était chargé
+      const files = new Map<string, File>(), seen = new Set<string>()
+      for (const [path, file] of z.visuals) {
+        const n = nfc(baseName(path))
+        if (!seen.has(n)) { seen.add(n); files.set(path, file) }
+      }
+      const byFolder = (m: Map<string, File[]>) => { const o = new Map<string, File[]>(); for (const [k, v] of m) o.set(norm(k), [...(o.get(norm(k)) ?? []), ...v]); return o }
+      filesRef.current = files; dirsRef.current = []; dirInRef.current = null; meta.current = new Map()
+      packRef.current = byFolder(z.packshots); joinRef.current = byFolder(z.attachments)
+      setDirIn(files.size ? `${f.name} (${files.size})` : ''); setSheetFilter('')
+      setPackInfo(z.packshots.size ? `Packshots du ZIP (${z.packshots.size} dossier${z.packshots.size > 1 ? 's' : ''})` : '')
+      setList([]); setRowsInfo(''); setXlsName('')
+      const count = (m: Map<string, File[]>) => [...m.values()].reduce((s, l) => s + l.length, 0)
+      setZipInfo(`${files.size} visuel(s) · ${count(z.packshots)} packshot(s) · ${count(z.attachments)} pièce(s) jointe(s)${z.ignored.length ? ` · ⚠ ${z.ignored.length} fichier(s) non utilisé(s) : ${z.ignored.map(baseName).slice(0, 5).join(', ')}${z.ignored.length > 5 ? '…' : ''}` : ''}`)
+      if (z.xlsx) await handleXlsx(z.xlsx)
+      else setError("ZIP : pas d'Excel dedans, choisis-le avec le bouton 📊.")
+    } catch (e: any) { setError(`ZIP : ${e?.message ?? e}`) } finally { setZipBusy(false) }
+  }
+
   /* ----------- Dossiers ----------- */
   const pickIn = async () => {
     try {
@@ -269,6 +303,7 @@ export default function LorealTab() {
   }
   const clearIn = () => {
     filesRef.current = new Map(); dirsRef.current = []; dirInRef.current = null; setDirIn(''); meta.current = new Map()
+    if (zipInfo) { packRef.current = new Map(); joinRef.current = new Map(); setPackInfo(''); setZipInfo('') }
     setList(itemsRef.current.map(i => ({ ...i, fileName: undefined, enabled: !i.yellow && !i.excluded })))
   }
   /** Dossier de packshots : chaque sous-dossier (ex. Look_05_WA2SUNINTENSEBLUE_Augustin, KD4GNP) → ses images. */
@@ -290,20 +325,25 @@ export default function LorealTab() {
       setPackInfo(`${h.name} (${map.size} dossier${map.size > 1 ? 's' : ''})`); force(x => x + 1)
     } catch (e: any) { if (e?.name !== 'AbortError') setError(`Packshots : ${e?.message ?? e}`) }
   }
-  /** Packshots de la photo : sous-dossier dont le nom commence le nom de la photo (le plus long l'emporte). */
-  const packshotsFor = (it: Item): File[] => {
+  /** Images de la photo : sous-dossier dont le nom commence le nom de la photo (le plus long l'emporte). */
+  const folderFor = (map: Map<string, File[]>, it: Item): File[] => {
     if (!it.fileName) return []
     const stem = norm(stemOf(baseName(it.fileName)))
-    const key = [...packRef.current.keys()].filter(k => stem.startsWith(k) && (stem.length === k.length || /[^a-z0-9]/.test(stem[k.length]))).sort((a, b) => b.length - a.length)[0]
-    return key ? packRef.current.get(key)!.slice(0, MAX_PACKSHOTS) : []
+    const key = [...map.keys()].filter(k => stem.startsWith(k) && (stem.length === k.length || /[^a-z0-9]/.test(stem[k.length]))).sort((a, b) => b.length - a.length)[0]
+    return key ? map.get(key)! : []
   }
+  const joinedFor = (it: Item) => folderFor(joinRef.current, it).slice(0, MAX_REFS)
+  const packshotsFor = (it: Item) => folderFor(packRef.current, it).slice(0, Math.min(MAX_PACKSHOTS, MAX_REFS - joinedFor(it).length))
+  /** Images collées dans l'Excel : inutiles si le ZIP fournit les pièces jointes (ce sont les mêmes, en petit). */
+  const xlsRefsFor = (it: Item) => joinedFor(it).length ? [] : it.xlsRefs
   const templateOf = (it: Item) => it.gabarit ? itemsRef.current.find(x => norm(x.num) === norm(it.gabarit!) || norm(stemOf(x.num)) === norm(stemOf(it.gabarit!))) : undefined
   /** Toutes les références d'une ligne, dans l'ordre d'envoi, avec leur description pour le prompt. */
   const refsFor = (it: Item): Ref[] => {
     const tpl = templateOf(it)
     return [
       ...packshotsFor(it).map(f => ({ src: f, label: `packshot du produit (photo client « ${f.name} ») : référence pour la forme, les couleurs et les détails exacts du produit` })),
-      ...it.xlsRefs.map(b => ({ src: b, label: 'photo du produit réel (fournie dans le brief de retouche) : référence de construction et de détails' })),
+      ...joinedFor(it).map(f => ({ src: f, label: `image de référence jointe par le client à sa demande (« ${f.name.replace(/^\d+_/, '')} ») : référence pour la forme et les détails demandés dans la retouche` })),
+      ...xlsRefsFor(it).map(b => ({ src: b, label: 'photo du produit réel (fournie dans le brief de retouche) : référence de construction et de détails' })),
       ...modelsFor(it),
       ...(tpl?.validated ? [{ src: tpl.validated, label: `gabarit validé (${tpl.num}, déjà retouché) : reproduis EXACTEMENT la même forme d'accessoire que sur ce gabarit (proportions, épaisseurs, taille relative au visage), dans le coloris de l'image 1` }] : []),
       ...it.refs.map(f => ({ src: f, label: '' })),
@@ -445,7 +485,20 @@ export default function LorealTab() {
         Sortie : même nom, <strong>mêmes dimensions au pixel près</strong>, JPEG. Gemini Pro : ≈ {PRICE['4K']} $ par photo en 4K, {PRICE['2K']} $ en 1K ou 2K.
       </p>
 
-      <div style={{ ...box, display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+      <div onDragOver={e => { e.preventDefault(); setOver(true) }} onDragLeave={() => setOver(false)}
+           onDrop={e => {
+             e.preventDefault(); setOver(false)
+             if (running || zipBusy) return
+             const fs = Array.from(e.dataTransfer.files), z = fs.find(f => /\.zip$/i.test(f.name)), x = fs.find(f => /\.xlsx$/i.test(f.name))
+             if (z) handleZip(z); else if (x) handleXlsx(x)
+             else setError('Glisse ici un ZIP ou un Excel. Pour un dossier, utilise le bouton 🗂.')
+           }}
+           style={{ ...box, display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center', ...(over ? { background: '#E8F2F5', outline: '2px dashed #0D4A5C' } : {}) }}>
+        <label title="Excel, visuels, packshots et pièces jointes d'un coup : le ZIP de corrections des revues client, sans le décompresser. Remplace ce qui est chargé." style={{ ...btn('#166534'), display: 'inline-block', opacity: running || zipBusy ? 0.5 : 1 }}>
+          🗜 {zipBusy ? 'Lecture du ZIP…' : zipInfo ? 'Changer de ZIP' : 'ZIP complet'}
+          <input type="file" accept=".zip" disabled={running || zipBusy} style={{ display: 'none' }} onChange={e => { const f = e.target.files?.[0]; e.target.value = ''; handleZip(f) }} />
+        </label>
+        <span style={{ fontSize: 12, color: '#6B7280' }}>{zipInfo ? '' : 'à choisir ou glisser ici, ou bien séparément :'}</span>
         <label style={{ ...btn('#0D4A5C'), display: 'inline-block' }}>
           📊 {xlsName || "Choisir l'Excel"}
           <input type="file" accept=".xlsx" style={{ display: 'none' }} onChange={e => handleXlsx(e.target.files?.[0])} />
@@ -454,6 +507,7 @@ export default function LorealTab() {
         {dirIn && <span style={{ fontSize: 12, color: '#374151' }}>{dirIn} <button onClick={clearIn} disabled={running} style={{ ...inp, fontSize: 11, cursor: 'pointer', background: '#fff', padding: '2px 6px' }}>✕</button></span>}
         <button onClick={pickPack} style={btn('#6B7A8A')} disabled={running} title="Optionnel : dossier des packshots client, un sous-dossier par look (ex. Look_05_…) ou par produit (ex. KD4GNP). Ils sont joints automatiquement en référence.">📦 {packInfo || 'Packshots (références)'}</button>
         <button onClick={pickOut} style={btn('#6B7A8A')} disabled={running}>📁 {dirOut || 'Dossier de sortie'}</button>
+        {zipInfo && <div style={{ width: '100%', fontSize: 12, color: '#374151' }}>🗜 {zipInfo}</div>}
         {rowsInfo && <div style={{ width: '100%', fontSize: 12, color: '#374151' }}>✓ {rowsInfo}{stats.missing.length > 0 && dirIn && <div style={{ marginTop: 4 }}>{stats.missing.map(m => <div key={m} style={{ color: m.startsWith('✓') ? '#166534' : '#92400E' }}>{m}</div>)}</div>}</div>}
         {error && <div style={{ width: '100%', fontSize: 13, color: '#991B1B' }}>⚠ {error}</div>}
       </div>
@@ -523,11 +577,11 @@ export default function LorealTab() {
               <textarea value={it.remark} onChange={e => update(idx, { remark: e.target.value })} disabled={running} rows={2}
                         style={{ ...inp, width: '100%', fontSize: 12, resize: 'vertical', boxSizing: 'border-box' }} />
               {(() => {
-                const pk = packshotsFor(it).length, tpl = templateOf(it), md = modelsFor(it).length
-                if (!pk && !it.xlsRefs.length && !it.gabarit && !md) return null
+                const pk = packshotsFor(it).length, pj = joinedFor(it).length, xl = xlsRefsFor(it).length, tpl = templateOf(it), md = modelsFor(it).length
+                if (!pk && !pj && !xl && !it.gabarit && !md) return null
                 return (
                   <div style={{ fontSize: 11, color: '#374151', marginTop: 4 }}>
-                    Références jointes : {pk} packshot{pk > 1 ? 's' : ''}{it.xlsRefs.length ? ` · ${it.xlsRefs.length} photo(s) de l'Excel` : ''}{md ? ` · ${md} visuel(s) modèle cité(s)` : ''}
+                    Références jointes : {pk} packshot{pk > 1 ? 's' : ''}{pj ? ` · ${pj} pièce${pj > 1 ? 's' : ''} jointe${pj > 1 ? 's' : ''} du client` : ''}{xl ? ` · ${xl} photo(s) de l'Excel` : ''}{md ? ` · ${md} visuel(s) modèle cité(s)` : ''}
                     {it.gabarit && (tpl
                       ? tpl.validated ? <span style={{ color: '#166534' }}> · gabarit {tpl.num} ✓ validé (joint)</span>
                         : <span style={{ color: '#92400E' }}> · ⏸ attend la validation du gabarit {tpl.num}</span>
@@ -535,7 +589,7 @@ export default function LorealTab() {
                   </div>
                 )
               })()}
-              {/photo|pj|personne/i.test(it.remark) && !it.refs.length && !it.xlsRefs.length && !packshotsFor(it).length && <div style={{ fontSize: 10, color: '#92400E', marginTop: 2 }}>⚠ la remarque parle d&apos;une photo jointe : ajoute-la en référence ci-dessous</div>}
+              {/photo|pj|personne/i.test(it.remark) && !it.refs.length && !it.xlsRefs.length && !joinedFor(it).length && !packshotsFor(it).length && <div style={{ fontSize: 10, color: '#92400E', marginTop: 2 }}>⚠ la remarque parle d&apos;une photo jointe : ajoute-la en référence ci-dessous</div>}
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginTop: 6 }}>
                 <div><div style={{ fontSize: 10, color: '#6B7280' }}>Avant</div>{file ? <Thumb file={file} /> : <div style={{ aspectRatio: '4/3', background: '#F3F4F6', borderRadius: 6 }} />}</div>
                 <div>
