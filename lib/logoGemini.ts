@@ -27,11 +27,11 @@ export function thumb(src: HTMLCanvasElement, x: number, y: number, w: number, h
 
 const dataUrl = (b: Blob) => new Promise<string>((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result as string); r.onerror = rej; r.readAsDataURL(b) })
 /** Image ≤ 1,4 Mo : envoyée dans la requête (data URL, limite Vercel 4,5 Mo par requête) ; au-delà : Vercel Blob. */
-export const up = async (b: Blob, name: string) => b.size <= 1.4e6 ? dataUrl(b) :
+export const up = async (b: Blob, name: string, inlineMax = 1.4e6) => b.size <= inlineMax ? dataUrl(b) :
   (await upload(`logo-batch-inputs/${Date.now()}-${name}`, b, { access: 'public', handleUploadUrl: '/api/blob-upload', contentType: b.type || 'image/jpeg' })).url
 
-export async function api(payload: Record<string, unknown>) {
-  const r = await fetch('/api/studio/logo-batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+export async function api(payload: Record<string, unknown>, endpoint = '/api/studio/logo-batch') {
+  const r = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
   const text = await r.text()
   let j: any
   try { j = JSON.parse(text) } catch { throw new Error(`HTTP ${r.status} : ${text.replace(/<[^>]+>/g, ' ').trim().slice(0, 160)}`) }

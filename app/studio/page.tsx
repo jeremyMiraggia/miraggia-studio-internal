@@ -23,6 +23,7 @@ import ColorTab from '@/components/tabs/ColorTab'
 import LingerieVisageTab from '@/components/tabs/LingerieVisageTab'
 import LorealTab from '@/components/tabs/LorealTab'
 import LogoFixTab from '@/components/tabs/LogoFixTab'
+import FaceFixTab from '@/components/tabs/FaceFixTab'
 import PacTab from '@/components/tabs/PacTab'
 import MarketingAssetsTab from '@/components/tabs/MarketingAssetsTab'
 import InstaTab from '@/components/tabs/InstaTab'
@@ -35,6 +36,7 @@ const TABS = [
   { id: 'lingerie-visage', label: '👙 Lingerie Visage' },
   { id: 'loreal',          label: '📊 Correction via Excel' },
   { id: 'logo',            label: '🏷 Logo' },
+  { id: 'repasse-visage',  label: '🙂 Repasse Visage' },
   { id: 'pac',             label: '🔧 PAC' },
   { id: 'marketing',       label: '📣 Marketing assets' },
   { id: 'brief',           label: '🎁 Brief + instructions' },
@@ -53,7 +55,7 @@ const TABS = [
 ]
 
 /** Onglets qui génèrent des images via Gemini / ChatGPT (Grain, Couleur, Video, Extracteur n'en génèrent pas ; Lingerie Visage passe par Seedream) → interrupteur. */
-const IMAGE_TABS = new Set(TABS.map(t => t.id).filter(id => !['grain', 'couleur', 'video', 'extract', 'lingerie-visage', 'logo', 'insta'].includes(id)))
+const IMAGE_TABS = new Set(TABS.map(t => t.id).filter(id => !['grain', 'couleur', 'video', 'extract', 'lingerie-visage', 'logo', 'repasse-visage', 'insta'].includes(id)))
 
 export default function StudioPage() {
   const [tab, setTab] = useState('simple')
@@ -118,6 +120,7 @@ export default function StudioPage() {
         {tab === 'lingerie-visage' && <LingerieVisageTab />}
         {tab === 'loreal'          && <LorealTab />}
         {tab === 'logo'            && <LogoFixTab />}
+        {tab === 'repasse-visage'  && <FaceFixTab />}
         {tab === 'pac'             && <PacTab />}
         {tab === 'marketing'       && <MarketingAssetsTab />}
         {tab === 'brief'           && <BriefTab />}
