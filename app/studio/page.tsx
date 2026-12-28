@@ -24,6 +24,7 @@ import LingerieVisageTab from '@/components/tabs/LingerieVisageTab'
 import LorealTab from '@/components/tabs/LorealTab'
 import LogoFixTab from '@/components/tabs/LogoFixTab'
 import FaceFixTab from '@/components/tabs/FaceFixTab'
+import RetouchePhotoshopTab from '@/components/tabs/RetouchePhotoshopTab'
 import PacTab from '@/components/tabs/PacTab'
 import MarketingAssetsTab from '@/components/tabs/MarketingAssetsTab'
 import InstaTab from '@/components/tabs/InstaTab'
@@ -37,6 +38,7 @@ const TABS = [
   { id: 'loreal',          label: '📊 Correction via Excel' },
   { id: 'logo',            label: '🏷 Logo' },
   { id: 'repasse-visage',  label: '🙂 Repasse Visage' },
+  { id: 'retouche-photoshop', label: '🩹 Retouches Photoshop' },
   { id: 'pac',             label: '🔧 PAC' },
   { id: 'marketing',       label: '📣 Marketing assets' },
   { id: 'brief',           label: '🎁 Brief + instructions' },
@@ -54,8 +56,8 @@ const TABS = [
   { id: 'extract',         label: '🔍 Extracteur' },
 ]
 
-/** Onglets qui génèrent des images via Gemini / ChatGPT (Grain, Couleur, Video, Extracteur n'en génèrent pas ; Lingerie Visage passe par Seedream) → interrupteur. */
-const IMAGE_TABS = new Set(TABS.map(t => t.id).filter(id => !['grain', 'couleur', 'video', 'extract', 'lingerie-visage', 'logo', 'repasse-visage', 'insta'].includes(id)))
+/** Onglets qui génèrent des images via Gemini / ChatGPT (Grain, Couleur, Video, Extracteur, Retouches Photoshop n'en génèrent pas ; Lingerie Visage passe par Seedream) → interrupteur. */
+const IMAGE_TABS = new Set(TABS.map(t => t.id).filter(id => !['grain', 'couleur', 'video', 'extract', 'lingerie-visage', 'logo', 'repasse-visage', 'retouche-photoshop', 'insta'].includes(id)))
 
 export default function StudioPage() {
   const [tab, setTab] = useState('simple')
@@ -121,6 +123,7 @@ export default function StudioPage() {
         {tab === 'loreal'          && <LorealTab />}
         {tab === 'logo'            && <LogoFixTab />}
         {tab === 'repasse-visage'  && <FaceFixTab />}
+        {tab === 'retouche-photoshop' && <RetouchePhotoshopTab />}
         {tab === 'pac'             && <PacTab />}
         {tab === 'marketing'       && <MarketingAssetsTab />}
         {tab === 'brief'           && <BriefTab />}
