@@ -239,7 +239,7 @@ export function warp(a: Pixels, b: Pixels, m: Affine): Uint8ClampedArray<ArrayBu
 
 /* ───────────── 2. préparation ───────────── */
 
-export type Prepared = { w: number; h: number; u: number; labA: Float32Array; labB: Float32Array; diff: Float32Array; shift: Float32Array }
+export type Prepared = { w: number; h: number; u: number; labA: Float32Array; labB: Float32Array; diff: Float32Array; fine: Float32Array; shift: Float32Array }
 
 export function prepare(a: Pixels, warped: Uint8ClampedArray): Prepared {
   const s = Math.min(1, WORK / Math.max(a.width, a.height))
@@ -248,12 +248,13 @@ export function prepare(a: Pixels, warped: Uint8ClampedArray): Prepared {
   const B4 = shrink(warped, a.width, a.height, 4, 4, w, h), B = new Float32Array(w * h * 3)
   for (let i = 0; i < w * h; i++) for (let c = 0; c < 3; c++) B[i * 3 + c] = B4[i * 4 + 3] > 254 ? B4[i * 4 + c] : A[i * 3 + c]
   const fa = blur(A, w, h, 3, 2 * u), fb = blur(B, w, h, 3, 2 * u)
-  const labA = toLab(fa), labB = toLab(fb), diff = new Float32Array(w * h)
+  const labA = toLab(fa), labB = toLab(fb), diff = new Float32Array(w * h), fine = new Float32Array(w * h)
 
   // Écart de teinte local, mesuré seulement là où les deux images montrent la même chose
   const num = new Float32Array(w * h * 3), den = new Float32Array(w * h)
   for (let i = 0; i < w * h; i++) {
     const o = i * 3
+    fine[i] = Math.min(60, Math.max(Math.abs(A[o] - B[o]), Math.abs(A[o + 1] - B[o + 1]), Math.abs(A[o + 2] - B[o + 2])))
     diff[i] = Math.hypot(labA[o] - labB[o], labA[o + 1] - labB[o + 1], labA[o + 2] - labB[o + 2])
     if (Math.max(Math.abs(fa[o] - fb[o]), Math.abs(fa[o + 1] - fb[o + 1]), Math.abs(fa[o + 2] - fb[o + 2])) < 14) {
       den[i] = 1
@@ -262,7 +263,7 @@ export function prepare(a: Pixels, warped: Uint8ClampedArray): Prepared {
   }
   const shift = blur(num, w, h, 3, 25 * u), d = blur(den, w, h, 1, 25 * u)
   for (let i = 0; i < w * h; i++) for (let c = 0; c < 3; c++) shift[i * 3 + c] /= d[i] + 0.02
-  return { w, h, u, labA, labB, diff, shift }
+  return { w, h, u, labA, labB, diff, fine, shift }
 }
 
 /* ───────────── 3. détection ───────────── */
@@ -307,14 +308,34 @@ export function detect({ w, h, u, labA, labB, diff }: Prepared, threshold: numbe
 
 /* ───────────── 4. fusion ───────────── */
 
-/** Renvoie seulement le rectangle modifié ; null si la zone est vide. */
-export function compose(a: Pixels, warped: Uint8ClampedArray, p: Prepared, mask: Uint8Array): Patch | null {
+/**
+ * Opacité du bon produit (0–1). La zone reste pleine ; le fondu s'étend vers l'extérieur, sur fade px (pour une image
+ * de 2000 px), et seulement là où les deux images montrent la même chose : ailleurs, il ferait un fantôme ou ramènerait un logo abîmé.
+ */
+export function opacity({ w, h, u, fine }: Prepared, mask: Uint8Array, fade: number): Float32Array {
+  const alpha = blur(Float32Array.from(mask), w, h, 1, Math.max(0.8, 1.5 * u)), r = fade * u
+  if (r < 1) return alpha
+  const d = dist2(i => mask[i] > 0, w, h)
+  // Écart de détail autour, mesuré hors de la zone : faible sur le tissu et le fond, fort sur un logo redessiné par l'IA
+  const num = blur(fine.map((v, i) => (mask[i] ? 0 : v)), w, h, 1, 5 * u), den = blur(Float32Array.from(mask, v => (v ? 0 : 1)), w, h, 1, 5 * u)
+  const same = num.map((v, i) => Math.max(0, Math.min(1, (14 - v / Math.max(den[i], 1e-3)) / 6)))
+  const ramp = new Float32Array(w * h)
+  for (let i = 0; i < ramp.length; i++) {
+    const t = 1 - Math.sqrt(d[i]) / r
+    if (t > 0) ramp[i] = t * t * (3 - 2 * t) * same[i]
+  }
+  for (let i = 0; i < alpha.length; i++) if (ramp[i] > alpha[i]) alpha[i] = ramp[i]
+  return alpha
+}
+
+/** Renvoie seulement le rectangle modifié ; null si la zone est vide. fade : largeur du fondu, voir opacity. */
+export function compose(a: Pixels, warped: Uint8ClampedArray, p: Prepared, mask: Uint8Array, fade: number): Patch | null {
   const { width: W, height: H } = a, { w, h } = p
   let x0 = w, y0 = h, x1 = -1, y1 = -1
   for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) if (mask[i]) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y }
   if (x1 < 0) return null
-  const alpha = blur(Float32Array.from(mask), w, h, 1, Math.max(0.8, 1.5 * p.u))
-  const pad = 8, sx = w / W, sy = h / H
+  const alpha = opacity(p, mask, fade)
+  const pad = 8 + Math.ceil(fade * p.u), sx = w / W, sy = h / H
   const X0 = Math.max(0, Math.floor((x0 - pad) / sx)), Y0 = Math.max(0, Math.floor((y0 - pad) / sy))
   const X1 = Math.min(W, Math.ceil((x1 + 1 + pad) / sx)), Y1 = Math.min(H, Math.ceil((y1 + 1 + pad) / sy))
   const pw = X1 - X0, ph = Y1 - Y0, data = new Uint8ClampedArray(pw * ph * 4)

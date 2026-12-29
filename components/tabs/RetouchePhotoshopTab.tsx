@@ -17,6 +17,8 @@ type Doc = { a: ImageData; b: ImageData; w: number; h: number }
 class Cancelled extends Error {}
 
 const DEFAULT_SENS = 60
+/** Largeur du fondu autour de la zone, en px pour une image de 2000 px de haut. */
+const DEFAULT_FADE = 40
 /** Sensibilité 0–100 → seuil de différence 55–5 (60 = réglage testé, seuil 25). */
 const thresholdOf = (s: number) => 55 - s / 2
 
@@ -28,6 +30,7 @@ export default function RetouchePhotoshopTab() {
   const [error, setError] = useState<string | null>(null)
   const [empty, setEmpty] = useState(false)
   const [sens, setSens] = useState(DEFAULT_SENS)
+  const [fade, setFade] = useState(DEFAULT_FADE)
   const [view, setView] = useState<View>('final')
   const [showZone, setShowZone] = useState(false)
   const [tool, setTool] = useState<Tool>('none')
@@ -88,11 +91,11 @@ export default function RetouchePhotoshopTab() {
   useEffect(() => { if (doc) paintZone(doc) }, [doc, paintZone])
 
   /* ----------- calcul ----------- */
-  const recompose = async (d: Doc, v: View) => {
+  const recompose = async (d: Doc, v: View, f = fade) => {
     const run = ++latest.current, mask = currentMask()
     setEmpty(!mask.some(x => x))
     paintZone(d)
-    const patch = await ask<Patch | null>({ type: 'compose', mask }, [mask.buffer])
+    const patch = await ask<Patch | null>({ type: 'compose', mask, fade: f }, [mask.buffer])
     if (run !== latest.current) return       // un coup de pinceau plus récent est en cours de calcul
     const c = finalRef.current ?? (finalRef.current = document.createElement('canvas'))
     c.width = d.a.width; c.height = d.a.height
@@ -226,7 +229,10 @@ export default function RetouchePhotoshopTab() {
             <button onClick={() => setTool(tool === 'erase' ? 'none' : 'erase')} style={pill(tool === 'erase')} title="Peins ce qui doit rester de l'image bonne qualité">🧽 Garder la bonne qualité</button>
             <label style={lab}>Taille <input type="range" min={6} max={200} value={size} onChange={e => setSize(+e.target.value)} /></label>
             <button onClick={undoLast} disabled={!undoCount || !!step} style={{ ...pill(false), opacity: undoCount && !step ? 1 : 0.5 }}>↩ Annuler</button>
-            <label style={{ ...lab, marginLeft: 'auto' }} title="Plus haut : détecte des changements plus subtils">
+            <label style={{ ...lab, marginLeft: 'auto' }} title="Largeur du passage progressif entre les deux images ; 0 = bord net">
+              Fondu <input type="range" min={0} max={150} step={5} value={fade} disabled={!!step} onChange={e => { const f = +e.target.value; setFade(f); guard(() => recompose(doc, view, f)) }} /> {fade}
+            </label>
+            <label style={lab} title="Plus haut : détecte des changements plus subtils">
               Sensibilité <input type="range" min={0} max={100} step={5} value={sens} disabled={!!step} onChange={e => setSens(+e.target.value)} onPointerUp={redetect} onKeyUp={redetect} /> {sens}
             </label>
           </div>

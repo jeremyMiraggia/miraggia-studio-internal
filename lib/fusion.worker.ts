@@ -4,7 +4,7 @@ import { align, compose, detect, prepare, warp, type Pixels, type Prepared } fro
 export type FusionRequest =
   | { type: 'load'; a: Pixels; b: Pixels }
   | { type: 'detect'; threshold: number }
-  | { type: 'compose'; mask: Uint8Array }
+  | { type: 'compose'; mask: Uint8Array; fade: number }
 
 const post = (msg: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(msg, transfer)
 let state: { a: Pixels; warped: Uint8ClampedArray<ArrayBuffer>; prep: Prepared } | null = null
@@ -23,7 +23,7 @@ self.onmessage = (e: MessageEvent<{ id: number; req: FusionRequest }>) => {
     } else {
       if (!state) throw new Error('Images non chargées.')
       if (req.type === 'detect') { const mask = detect(state.prep, req.threshold); post({ id, ok: mask }, [mask.buffer]) }
-      else { const patch = compose(state.a, state.warped, state.prep, req.mask); post({ id, ok: patch }, patch ? [patch.data.buffer] : []) }
+      else { const patch = compose(state.a, state.warped, state.prep, req.mask, req.fade); post({ id, ok: patch }, patch ? [patch.data.buffer] : []) }
     }
   } catch (err: any) { post({ id, error: err?.message ?? String(err) }) }
 }
