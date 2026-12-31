@@ -11,6 +11,7 @@
 import { NextResponse } from 'next/server'
 import { put } from '@vercel/blob'
 import sharp from 'sharp'
+import { buildNatureMortePrompt, splitNatureMortePrompt } from '@/lib/natureMortePrompt'
 import { imageFetch, imageProviderOf, withImageCost } from '@/lib/imageModel'
 
 export const maxDuration = 300
@@ -33,6 +34,7 @@ async function handlePOST(request: Request) {
     let ratio        = '3:4'
     let quality      = '2K'
     let sku          = 'Nature Morte'
+    let customPrompt = ''
 
     const contentType = request.headers.get('content-type') ?? ''
     if (contentType.includes('application/json')) {
@@ -49,6 +51,7 @@ async function handlePOST(request: Request) {
       ratio       = body.ratio       ?? '3:4'
       quality     = body.quality     ?? '2K'
       sku         = body.sku         ?? 'Nature Morte'
+      customPrompt = typeof body.prompt === 'string' ? body.prompt : ''
     } else {
       // === MODE multipart (legacy) ===
       const formData = await request.formData()
@@ -84,83 +87,22 @@ async function handlePOST(request: Request) {
     }}}
 
     // === Construction du prompt ADAPTATIF selon les inputs présents ===
-    const sessionId = Date.now()
-    const intro: string[] = [
-      `[SESSION ${sessionId}]`,
-      `Créer un visuel NATURE MORTE (still life) éditorial pour un catalogue mode / e-commerce.`,
-      `SKU : "${sku}".`,
-      ``,
-      `⚠ COMPOSITION NATURE MORTE : les produits sont mis en scène de manière esthétique et éditoriale, ` +
-      `pas juste posés à plat. Composition travaillée, lumière soignée, ambiance premium. ` +
-      `Ce n'est PAS un packshot ghost classique — c'est une VRAIE MISE EN SCÈNE avec ambiance.`,
-      ``,
-    ]
-
-    // ★ Reference (inspiration) — 0, 1 ou N images
-    if (references.length === 1) {
-      intro.push(
-        `⚠ IMAGE DE RÉFÉRENCE (inspiration — 1 image attachée) : cette image te donne L'ESPRIT / L'AMBIANCE / LA COMPOSITION à recréer. ` +
-        `Copie sa mise en scène, sa lumière, son cadrage, son mood. ` +
-        `⚠ MAIS le/les produit(s) montré(s) dans cette référence sont IRRELEVANT — remplace-les par le(s) produit(s) fourni(s) plus bas dans le prompt.`,
-      )
-    } else if (references.length > 1) {
-      intro.push(
-        `⚠ IMAGES DE RÉFÉRENCE (${references.length} images d'inspiration attachées) : ces ${references.length} images t'inspirent l'ambiance / le mood / la palette / la composition à créer. ` +
-        `Fais la SYNTHÈSE de ces références : combine leurs points communs (lumière, ambiance, style de composition, palette de couleurs), pas nécessairement un détail précis d'une seule. ` +
-        `⚠ Les produits montrés dans ces références sont IRRELEVANT — remplace-les par le(s) produit(s) fourni(s) plus bas dans le prompt. Utilise les références uniquement pour l'esprit/mood.`,
-      )
-    }
-
-    // ★ Decors (fond spécifique)
-    if (decors) {
-      intro.push(
-        `⚠ DÉCOR IMPOSÉ ("${decorsName}" — image jointe) : utilise ce fond EXACTEMENT tel qu'il est. Ne le modifie pas, ne le régénère pas, ` +
-        `préserve sa couleur / texture / lumière pixel-perfect. Compose les produits DESSUS.`,
-      )
-    } else if (references.length > 0) {
-      intro.push(
-        `⚠ FOND : puisque aucun décor n'est imposé, reproduis fidèlement le fond / l'ambiance des références d'inspiration.`,
-      )
-    } else {
-      intro.push(
-        `⚠ FOND : fond neutre studio (beige, taupe, blanc cassé — au choix selon l'ambiance des produits). ` +
-        `Uniforme, propre, éditorial premium.`,
-      )
-    }
-
-    // ★ Model (mannequin partiel ou total selon inspiration)
-    if (modelBody || modelFace) {
-      intro.push(
-        `⚠ MANNEQUIN "${modelName}" (photos jointes) : un mannequin ou une PARTIE du corps du mannequin apparaît dans le visuel. ` +
-        `Regarde la référence d'inspiration pour comprendre quelle partie apparaît (main, bras, jambe, silhouette partielle, corps entier, etc.) et à quel endroit. ` +
-        `Utilise l'identité du mannequin fourni : peau, ethnicité, cheveux, visage. ` +
-        `Si le corps entier est visible : applique la morphologie top-model longiligne (jambes longues, silhouette élancée, 9-10 têtes).`,
-      )
-    } else {
-      intro.push(
-        `⚠ AUCUN MANNEQUIN dans ce visuel — pure nature morte de produits. Ne fais apparaître AUCUN humain (pas de main, pas de silhouette, pas de partie de corps).`,
-      )
-    }
-
-    // ★ Description
-    if (description) {
-      intro.push(``, `⚠ CONSIGNES SPÉCIFIQUES : ${description}`)
-    }
-
-    // ★ Fabric + qualité
-    intro.push(
-      ``,
-      `⚠ QUALITÉ : rendu ultra piqué, éclairage soigné et naturel (pas de flash cheap), ombres douces cohérentes, ` +
-      `matières bien rendues, palette éditoriale premium. Style Zara / Massimo Dutti / Sézane / Toteme.`,
-      `⚠ TISSUS : si des vêtements sont dans le visuel, ils apparaissent parfaitement repassés (lisses, sans plis, sans froissement).`,
-    )
+    // Prompt modifié à la main dans l'onglet : il remplace entièrement celui-ci
+    const custom = !!customPrompt.trim()
+    const prompt = custom ? customPrompt : buildNatureMortePrompt({
+      sku, nRefs: references.length, decors: !!decors, decorsName, model: !!(modelBody || modelFace), modelName, description,
+    })
+    const { intro, check } = splitNatureMortePrompt(prompt)
 
     // === Construction des parts (images étiquetées) ===
-    const parts: any[] = [{ text: intro.join('\n') }]
+    const parts: any[] = [{ text: `[SESSION ${Date.now()}]\n${intro}` }]
 
     // References (inspiration) EN PREMIER (Gemini les ancre le plus)
     for (let i = 0; i < references.length; i++) {
-      const label = references.length === 1
+      // Prompt modifié : étiquettes neutres, pour ne pas contredire ce qui a été écrit
+      const label = custom
+        ? `=== IMAGE DE RÉFÉRENCE${references.length > 1 ? ` ${i + 1}/${references.length}` : ''} ===`
+        : references.length === 1
         ? `=== IMAGE DE RÉFÉRENCE (inspiration : mood, composition, ambiance à recréer) ===`
         : `=== RÉFÉRENCE D'INSPIRATION ${i + 1}/${references.length} (fais la synthèse de toutes les références pour l'ambiance) ===`
       parts.push({ text: label })
@@ -169,7 +111,7 @@ async function handlePOST(request: Request) {
 
     // Decors (fond)
     if (decors) {
-      parts.push({ text: `=== DÉCOR IMPOSÉ ("${decorsName}") — fond pixel-perfect à préserver ===` })
+      parts.push({ text: custom ? `=== DÉCOR ("${decorsName}") ===` : `=== DÉCOR IMPOSÉ ("${decorsName}") — fond pixel-perfect à préserver ===` })
       parts.push(await toInlinePart(decors))
     }
 
@@ -187,15 +129,8 @@ async function handlePOST(request: Request) {
     parts.push({ text: `=== PRODUIT${products.length > 1 ? 'S' : ''} À METTRE EN SCÈNE (${products.length} article${products.length > 1 ? 's' : ''}) — leur identité doit être STRICTEMENT préservée (couleur, matière, coupe, coutures, détails, étiquette). ⚠ Leur échelle dans le packshot est irrelevant — adapte-la à la composition finale. ===` })
     for (const p of products) parts.push(await toInlinePart(p))
 
-    // Final self-check
-    parts.push({ text:
-      `⚠ SELF-CHECK final :\n` +
-      `  1) Composition = ambiance/mood ${references.length > 1 ? `synthèse des ${references.length} références d'inspiration` : references.length === 1 ? 'de la référence d\'inspiration' : '(à imaginer selon les produits)'}\n` +
-      `  2) Produits = ceux fournis dans les images "PRODUIT" (couleur/matière exactes, sans hallucinations)\n` +
-      `  3) Fond = ${decors ? 'décor imposé (pixel-perfect)' : references.length > 0 ? 'ambiance des références' : 'fond neutre studio'}\n` +
-      `  4) Mannequin = ${(modelBody || modelFace) ? 'oui, partie visible selon la référence' : 'ABSENT — pure nature morte, aucun humain'}\n` +
-      `Output = un visuel Nature Morte éditorial premium.`
-    })
+    // Contrôle final (absent si la personne l'a retiré du prompt)
+    if (check) parts.push({ text: check })
 
     const imageSize = quality === '4K' ? '4K' : quality === '1K' ? '1K' : '2K'
     const geminiBody = JSON.stringify({

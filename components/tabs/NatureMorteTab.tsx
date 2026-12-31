@@ -4,23 +4,45 @@
  *
  * Pour chaque ligne du CSV LOOK :
  *   - Envoie à /api/studio/nature-morte les inputs présents (produits + éventuel reference/decors/model)
- *   - Le prompt Gemini s'adapte automatiquement
+ *   - Le prompt Gemini s'adapte automatiquement ; il s'affiche sous chaque visuel et peut être modifié avant de relancer
+ *   - Chaque relance ajoute une version, sans effacer les précédentes
  */
 import { useMemo, useRef, useState } from 'react'
 import JSZip from 'jszip'
 import { upload } from '@vercel/blob/client'
 import Dropzone from '@/components/ui/Dropzone'
+import { buildNatureMortePrompt } from '@/lib/natureMortePrompt'
 import { compressImage } from '@/lib/compressImage'
 import { parseNatureMorteExport, type NatureMorteTask, type NatureMorteExport } from '@/lib/notion/parseNatureMorteExport'
 
 type TaskStatus = 'pending' | 'running' | 'done' | 'saved' | 'error' | 'skipped'
 
+type Version = { url: string; prompt: string; ratio: string; quality: string }
+
 type State = {
   task:      NatureMorteTask
   status:    TaskStatus
   enabled:   boolean
-  imageUrl?: string
+  imageUrl?: string        // version affichée (et mise dans le ZIP)
+  versions:  Version[]
+  prompt?:   string        // prompt modifié à la main ; absent = prompt automatique
+  open?:     boolean       // prompt affiché
   error?:    string
+}
+
+const autoPrompt = (t: NatureMorteTask) => buildNatureMortePrompt({
+  sku: t.sku, nRefs: t.referenceFiles.length,
+  decors: !!t.decorsFile, decorsName: t.decorsName ?? '',
+  model: !!(t.modelBodyFile || t.modelFaceFile), modelName: t.modelName ?? '',
+  description: t.description ?? '',
+})
+
+/** Une seule URL d'aperçu par fichier : l'onglet se redessine à chaque lettre tapée dans un prompt. */
+const previews = new WeakMap<File, string>()
+const previewOf = (f: File) => {
+  let u = previews.get(f)
+  if (!u) { u = URL.createObjectURL(f); previews.set(f, u) }
+  return u
 }
 
 function sanitizeFilename(s: string): string {
@@ -76,7 +98,7 @@ export default function NatureMorteTab() {
     try {
       const res = await parseNatureMorteExport(files[0], (msg) => setProgress(msg))
       setParsed(res)
-      const newStates: State[] = res.tasks.map(t => ({ task: t, status: 'pending', enabled: true }))
+      const newStates: State[] = res.tasks.map(t => ({ task: t, status: 'pending', enabled: true, versions: [] }))
       setStates(newStates)
       statesRef.current = newStates
     } catch (e: any) {
@@ -107,15 +129,16 @@ export default function NatureMorteTab() {
     setSavedCount(0)
   }
 
-  const writeToOutputDir = async (state: State): Promise<boolean> => {
+  /** Une relance s'enregistre sous un nouveau nom (_v2, _v3…) : la version précédente reste dans le dossier. */
+  const writeToOutputDir = async (task: NatureMorteTask, imageUrl: string, version: number): Promise<boolean> => {
     const handle = outputDirHandleRef.current
-    if (!handle || !state.imageUrl) return false
+    if (!handle) return false
     try {
-      const resp = await fetch(state.imageUrl)
+      const resp = await fetch(imageUrl)
       if (!resp.ok) throw new Error(`Fetch HTTP ${resp.status}`)
       const blob = await resp.blob()
       const ext = (blob.type.match(/^image\/(\w+)/) ?? [])[1]?.replace('jpeg', 'jpg') ?? 'jpg'
-      const filename = `${sanitizeFilename(state.task.sku)}_${state.task.id}.${ext}`
+      const filename = `${sanitizeFilename(task.sku)}_${task.id}${version > 1 ? `_v${version}` : ''}.${ext}`
       const fileHandle = await handle.getFileHandle(filename, { create: true })
       const writable = await fileHandle.createWritable()
       await writable.write(blob)
@@ -129,7 +152,7 @@ export default function NatureMorteTab() {
 
   /* ----------- ZIP download (toutes les images générées) ----------- */
   const downloadZip = async () => {
-    const doneStates = statesRef.current.filter(s => (s.status === 'done' || s.status === 'saved') && s.imageUrl)
+    const doneStates = statesRef.current.filter(s => s.imageUrl)
     if (doneStates.length === 0) {
       setError('Aucun visuel généré à empaqueter.')
       return
@@ -189,124 +212,108 @@ export default function NatureMorteTab() {
   }
 
   /* ----------- Génération ----------- */
+  /** Modifie une tâche ; sans effet si un autre ZIP a été chargé entre-temps. */
+  const patch = (task: NatureMorteTask, p: Partial<State>) => {
+    const next = statesRef.current.map(s => (s.task === task ? { ...s, ...p } : s))
+    statesRef.current = next
+    setStates(next)
+  }
+
+  // === UPLOAD DIRECT VERS VERCEL BLOB (aucune limite de taille) ===
+  // Le navigateur envoie chaque image vers Blob, l'API ne reçoit que les URLs.
+  // Chaque fichier n'est envoyé qu'une fois : une relance réutilise les mêmes URLs.
+  const compress = async (f: File) => {
+    try {
+      const out = await compressImage(f, { maxSide: 1600, quality: 0.85, maxBytes: 500_000 })
+      // Vérifie que la conversion JPEG a bien eu lieu. Si le fichier ressort
+      // avec un type non-standard (TIFF, BMP — non décodables par le canvas),
+      // on le signale mais on le laisse passer (le serveur le re-convertira).
+      if (out.type !== 'image/jpeg' && out.type !== 'image/png' && out.type !== 'image/webp') {
+        console.warn(`[NatureMorte] ${f.name} : conversion JPEG échouée (type=${out.type}) — envoi tel quel`)
+      }
+      return out
+    } catch (e) {
+      console.warn(`[NatureMorte] compress failed pour ${f.name}, envoi original`, e)
+      return f
+    }
+  }
+  const uploads = useRef(new WeakMap<File, Promise<string>>())
+  const uploadToBlob = (f: File): Promise<string> => {
+    let p = uploads.current.get(f)
+    if (!p) {
+      p = (async () => {
+        const compressed = await compress(f)
+        const blob = await upload(`nature-morte-inputs/${Date.now()}-${compressed.name}`, compressed, {
+          access: 'public',
+          handleUploadUrl: '/api/blob-upload',
+          contentType: compressed.type || 'application/octet-stream',
+        })
+        return blob.url
+      })()
+      p.catch(() => uploads.current.delete(f))
+      uploads.current.set(f, p)
+    }
+    return p
+  }
+
+  /** Génère (ou relance) un visuel avec le prompt affiché. */
+  const generateOne = async (t: NatureMorteTask) => {
+    const start = statesRef.current.find(s => s.task === t)
+    if (!start || start.status === 'running') return
+    const auto = autoPrompt(t)
+    const prompt = start.prompt?.trim() ? start.prompt : auto
+    patch(t, { status: 'running', error: undefined })
+    try {
+      const productUrls = await Promise.all(t.productFiles.map(uploadToBlob))
+      const referenceUrls = await Promise.all(t.referenceFiles.map(uploadToBlob))
+      const decorsUrl    = t.decorsFile    ? await uploadToBlob(t.decorsFile)    : null
+      const modelBodyUrl = t.modelBodyFile ? await uploadToBlob(t.modelBodyFile) : null
+      const modelFaceUrl = t.modelFaceFile ? await uploadToBlob(t.modelFaceFile) : null
+
+      const resp = await fetch('/api/studio/nature-morte', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productUrls, referenceUrls, decorsUrl, modelBodyUrl, modelFaceUrl,
+          modelName:  t.modelName  ?? '',
+          decorsName: t.decorsName ?? '',
+          description: t.description ?? '',
+          prompt: prompt === auto ? undefined : prompt,
+          sku: t.sku, ratio, quality,
+        }),
+      })
+      // Réponse pas forcément JSON en cas d'erreur Vercel (413, 502, etc.)
+      const rawText = await resp.text()
+      let json: any
+      try { json = JSON.parse(rawText) }
+      catch {
+        // HTML brut de Vercel : "Request Entity Too Large" (413), "Bad Gateway" (502), etc.
+        const shortMsg = rawText.replace(/<[^>]+>/g, ' ').trim().slice(0, 200)
+        if (resp.status === 413) throw new Error(`413 Trop volumineux : la requête dépasse 4.5 MB (Vercel). Baisse le nombre d'images ou compresse davantage. ${shortMsg}`)
+        throw new Error(`HTTP ${resp.status} : ${shortMsg}`)
+      }
+      if (!resp.ok) throw new Error(json.error || `HTTP ${resp.status}`)
+      const url = json.imageUrl
+      if (!url) throw new Error('Réponse sans URL.')
+
+      const versions = [...(statesRef.current.find(s => s.task === t)?.versions ?? []), { url, prompt, ratio, quality }]
+      patch(t, { status: 'done', imageUrl: url, versions })
+      if (outputDirHandleRef.current && await writeToOutputDir(t, url, versions.length)) {
+        setSavedCount(c => c + 1)
+        patch(t, { status: 'saved' })
+      }
+    } catch (e: any) {
+      // Une relance ratée garde le visuel précédent
+      patch(t, { status: start.versions.length ? 'done' : 'error', error: e?.message ?? String(e) })
+    }
+  }
+
   const runGeneration = async () => {
     if (running) return
     if (statesRef.current.length === 0) { setError('Aucune task. Drop un ZIP Notion.'); return }
     setRunning(true)
     setError(null)
-
-    setStates(prev => {
-      const next = prev.map(s => (s.status === 'done' || s.status === 'saved') ? s
-        : { ...s, status: 'pending' as TaskStatus, error: undefined })
-      statesRef.current = next
-      return next
-    })
-
-    const todo = statesRef.current
-      .map((s, idx) => ({ s, idx }))
-      .filter(({ s }) => s.enabled && s.status !== 'done' && s.status !== 'saved')
-
-    const runOne = async ({ idx }: { idx: number }) => {
-      const state = statesRef.current[idx]
-      if (!state) return
-      const t = state.task
-
-      setStates(prev => {
-        const next = [...prev]
-        next[idx] = { ...next[idx], status: 'running', error: undefined }
-        statesRef.current = next
-        return next
-      })
-
-      try {
-        // === UPLOAD DIRECT VERS VERCEL BLOB (aucune limite de taille) ===
-        // Le navigateur upload chaque image directement vers Blob storage,
-        // puis on envoie SEULEMENT les URLs à l'API (payload JSON de ~2 KB).
-        // → Plus jamais d'erreur 413, peu importe le nombre/poids des images.
-        const compress = async (f: File) => {
-          try {
-            const out = await compressImage(f, { maxSide: 1600, quality: 0.85, maxBytes: 500_000 })
-            // Vérifie que la conversion JPEG a bien eu lieu. Si le fichier ressort
-            // avec un type non-standard (TIFF, BMP — non décodables par le canvas),
-            // on le signale mais on le laisse passer (le serveur le re-convertira).
-            if (out.type !== 'image/jpeg' && out.type !== 'image/png' && out.type !== 'image/webp') {
-              console.warn(`[NatureMorte] ${f.name} : conversion JPEG échouée (type=${out.type}) — envoi tel quel`)
-            }
-            return out
-          } catch (e) {
-            console.warn(`[NatureMorte] compress failed pour ${f.name}, envoi original`, e)
-            return f
-          }
-        }
-        const uploadToBlob = async (f: File): Promise<string> => {
-          const compressed = await compress(f)
-          const blob = await upload(`nature-morte-inputs/${Date.now()}-${compressed.name}`, compressed, {
-            access: 'public',
-            handleUploadUrl: '/api/blob-upload',
-            contentType: compressed.type || 'application/octet-stream',
-          })
-          return blob.url
-        }
-
-        const productUrls = await Promise.all(t.productFiles.map(uploadToBlob))
-        const referenceUrls = await Promise.all(t.referenceFiles.map(uploadToBlob))
-        const decorsUrl    = t.decorsFile    ? await uploadToBlob(t.decorsFile)    : null
-        const modelBodyUrl = t.modelBodyFile ? await uploadToBlob(t.modelBodyFile) : null
-        const modelFaceUrl = t.modelFaceFile ? await uploadToBlob(t.modelFaceFile) : null
-
-        const resp = await fetch('/api/studio/nature-morte', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            productUrls, referenceUrls, decorsUrl, modelBodyUrl, modelFaceUrl,
-            modelName:  t.modelName  ?? '',
-            decorsName: t.decorsName ?? '',
-            description: t.description ?? '',
-            sku: t.sku, ratio, quality,
-          }),
-        })
-        // Réponse pas forcément JSON en cas d'erreur Vercel (413, 502, etc.)
-        const rawText = await resp.text()
-        let json: any
-        try { json = JSON.parse(rawText) }
-        catch {
-          // HTML brut de Vercel : "Request Entity Too Large" (413), "Bad Gateway" (502), etc.
-          const shortMsg = rawText.replace(/<[^>]+>/g, ' ').trim().slice(0, 200)
-          if (resp.status === 413) throw new Error(`413 Trop volumineux : la requête dépasse 4.5 MB (Vercel). Baisse le nombre d'images ou compresse davantage. ${shortMsg}`)
-          throw new Error(`HTTP ${resp.status} : ${shortMsg}`)
-        }
-        if (!resp.ok) throw new Error(json.error || `HTTP ${resp.status}`)
-        const url = json.imageUrl
-        if (!url) throw new Error('Réponse sans URL.')
-
-        setStates(prev => {
-          const next = [...prev]
-          next[idx] = { ...next[idx], status: 'done', imageUrl: url }
-          statesRef.current = next
-          return next
-        })
-
-        if (outputDirHandleRef.current) {
-          const saved = await writeToOutputDir({ ...state, status: 'done', imageUrl: url })
-          if (saved) {
-            setSavedCount(c => c + 1)
-            setStates(prev => {
-              const next = [...prev]
-              next[idx] = { ...next[idx], status: 'saved' }
-              statesRef.current = next
-              return next
-            })
-          }
-        }
-      } catch (e: any) {
-        setStates(prev => {
-          const next = [...prev]
-          next[idx] = { ...next[idx], status: 'error', error: e?.message ?? String(e) }
-          statesRef.current = next
-          return next
-        })
-      }
-    }
+    const todo = statesRef.current.filter(s => s.enabled && !s.imageUrl && s.status !== 'running').map(s => s.task)
 
     const pool = Math.max(1, Math.min(concurrency, 6))
     let cursor = 0
@@ -314,7 +321,7 @@ export default function NatureMorteTab() {
       while (cursor < todo.length) {
         const my = cursor++
         setProgress(`Génération ${my + 1}/${todo.length}…`)
-        await runOne(todo[my])
+        await generateOne(todo[my])
       }
     })
     await Promise.all(workers)
@@ -325,11 +332,11 @@ export default function NatureMorteTab() {
   const stats = useMemo(() => {
     const total   = states.length
     const enabled = states.filter(s => s.enabled).length
-    const done    = states.filter(s => s.status === 'done' || s.status === 'saved').length
+    const done    = states.filter(s => s.imageUrl).length
     const saved   = states.filter(s => s.status === 'saved').length
     const errors  = states.filter(s => s.status === 'error').length
     const runningN= states.filter(s => s.status === 'running').length
-    const toRun   = states.filter(s => s.enabled && s.status !== 'done' && s.status !== 'saved').length
+    const toRun   = states.filter(s => s.enabled && !s.imageUrl && s.status !== 'running').length
     return { total, enabled, done, saved, errors, running: runningN, toRun }
   }, [states])
 
@@ -355,6 +362,45 @@ export default function NatureMorteTab() {
     fontSize: 10, fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase',
   })
 
+  /** Versions, prompt utilisé (modifiable) et relance, sous chaque visuel. */
+  const renderPrompt = (s: State) => {
+    const t = s.task
+    const auto = autoPrompt(t)
+    const text = s.prompt ?? auto
+    const shown = s.versions.find(v => v.url === s.imageUrl)
+    const busy = s.status === 'running'
+    const small = (bg: string, color = '#fff', off = false): React.CSSProperties => ({ ...btn(bg, color), padding: '4px 10px', fontSize: 11, opacity: off ? 0.5 : 1, cursor: off ? 'not-allowed' : 'pointer' })
+    return (
+      <div style={{ marginTop: 8 }}>
+        {s.versions.length > 1 && (
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 6 }}>
+            {s.versions.map((v, i) => (
+              <button key={v.url} onClick={() => patch(t, { imageUrl: v.url })} title={`${v.ratio} · ${v.quality}${v.prompt === auto ? ' · prompt d’origine' : ' · prompt modifié'}`}
+                      style={{ ...small(v.url === s.imageUrl ? '#0D4A5C' : '#E5E7EB', v.url === s.imageUrl ? '#fff' : '#374151'), padding: '2px 8px' }}>v{i + 1}</button>
+            ))}
+          </div>
+        )}
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+          <button onClick={() => patch(t, { open: !s.open })} style={small('#E5E7EB', '#374151')}>{s.open ? '▴ Masquer le prompt' : '📝 Prompt'}</button>
+          <button onClick={() => generateOne(t)} disabled={busy || !text.trim()} style={small('#0D4A5C', '#fff', busy || !text.trim())}
+                  title={`Avec le prompt affiché, en ${ratio} et ${quality}`}>{busy ? '⏳ En cours…' : s.versions.length ? '↻ Relancer' : '▶ Générer'}</button>
+          {text !== auto && <span style={{ fontSize: 10, color: '#92400E' }}>prompt modifié</span>}
+        </div>
+        {s.open && (
+          <>
+            <textarea value={text} disabled={busy} onChange={e => patch(t, { prompt: e.target.value })} aria-label={`Prompt de ${t.sku}`}
+                      style={{ ...inp, minHeight: 340, marginTop: 8, fontSize: 12, lineHeight: 1.5, fontFamily: 'system-ui', boxSizing: 'border-box', resize: 'vertical' }} />
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 4 }}>
+              {text !== auto && <button disabled={busy} onClick={() => patch(t, { prompt: undefined })} style={small('#E5E7EB', '#374151', busy)}>Revenir au prompt d&apos;origine</button>}
+              {shown && shown.prompt !== text && <button disabled={busy} onClick={() => patch(t, { prompt: shown.prompt === auto ? undefined : shown.prompt })} style={small('#E5E7EB', '#374151', busy)}>Reprendre le prompt de la version affichée</button>}
+              <span style={{ fontSize: 11, color: '#6B7280' }}>Les images (produits, inspirations, décor, mannequin) sont jointes automatiquement.</span>
+            </div>
+          </>
+        )}
+      </div>
+    )
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div style={card}>
@@ -367,6 +413,7 @@ export default function NatureMorteTab() {
         <p style={{ fontSize: 13, color: '#6B7280', margin: 0 }}>
           Drop un ZIP Notion "LOOK (LIFESTYLE)". Chaque ligne = 1 nature morte.
           Le prompt s'adapte selon les colonnes remplies : <em>produits (obligatoires) + éventuel(le) REFERENCE, Decors, Model, Description</em>.
+          Sous chaque visuel, « Prompt » affiche le texte envoyé : modifie-le puis relance, les anciennes versions restent disponibles.
         </p>
       </div>
 
@@ -466,6 +513,7 @@ export default function NatureMorteTab() {
                   border: '1px solid #E5E7EB', borderRadius: 8, padding: 10,
                   background: s.enabled ? '#fff' : '#F9FAFB',
                   opacity: s.enabled ? 1 : 0.55,
+                  gridColumn: s.open ? '1 / -1' : undefined,
                 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
                     <input type="checkbox" checked={s.enabled}
@@ -498,10 +546,10 @@ export default function NatureMorteTab() {
                   )}
 
                   {/* Preview mini : 1ère reference + result */}
-                  <div style={{ display: 'flex', gap: 4 }}>
+                  <div style={{ display: 'flex', gap: 4, maxWidth: s.open ? 480 : undefined }}>
                     {t.referenceFiles[0] && (
                       <div style={{ flex: 1, aspectRatio: '3/4', background: '#F3F4F6', borderRadius: 4, overflow: 'hidden', position: 'relative' }}>
-                        <img src={URL.createObjectURL(t.referenceFiles[0])} alt="ref"
+                        <img src={previewOf(t.referenceFiles[0])} alt="ref"
                              style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                         {t.referenceFiles.length > 1 && (
                           <span style={{ position: 'absolute', top: 2, right: 2, background: 'rgba(124,58,237,0.9)',
@@ -526,7 +574,7 @@ export default function NatureMorteTab() {
 
                   {s.error && (
                     <div style={{ fontSize: 10, color: '#EF4444', marginTop: 4 }} title={s.error}>
-                      {s.error.slice(0, 60)}
+                      {s.open ? s.error : s.error.slice(0, 60)}
                     </div>
                   )}
                   {t.warnings.length > 0 && (
@@ -534,6 +582,7 @@ export default function NatureMorteTab() {
                       ⚠ {t.warnings[0]}
                     </div>
                   )}
+                  {renderPrompt(s)}
                 </div>
               )
             })}
